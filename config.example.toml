@@ -21,9 +21,10 @@ media_browse_roots = []
 incremental_browse_roots = []
 
 # Optional mappings used by the Windows WebView client. Keys are backend roots;
-# values are UNC roots reachable from the Windows desktop.
+# values are absolute Windows drive roots or complete UNC roots reachable from
+# the Windows desktop.
 [storage.windows_path_mappings]
-# "/media" = "\\\\192.168.1.20\\Media"
+# "/media" = "Z:\\"
 # "/incoming" = "\\\\192.168.1.20\\Incoming"
 
 [matching]
