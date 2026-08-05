@@ -1,0 +1,37 @@
+name: mediadedup
+
+services:
+  server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: mediadedup:local
+    container_name: mediadedup-server
+    restart: unless-stopped
+    init: true
+    ports:
+      - "${MEDIADEDUP_LISTEN_ADDRESS:-127.0.0.1}:${MEDIADEDUP_PORT:-8765}:8765"
+    environment:
+      MEDIADEDUP_DATA_DIR: /var/lib/mediadedup
+      MEDIADEDUP_BOOTSTRAP_FILE: /var/lib/mediadedup/bootstrap.toml
+      MEDIADEDUP_MEDIA_ROOTS: /media
+      MEDIADEDUP_INCREMENTAL_ROOTS: /incoming
+      TZ: "${TZ:-Asia/Shanghai}"
+    volumes:
+      - type: bind
+        source: "${MEDIADEDUP_DATA_PATH:?Set an absolute MEDIADEDUP_DATA_PATH in .env}"
+        target: /var/lib/mediadedup
+      - type: bind
+        source: "${MEDIADEDUP_MEDIA_PATH:?Set MEDIADEDUP_MEDIA_PATH in .env}"
+        target: /media
+      - type: bind
+        source: "${MEDIADEDUP_INCREMENTAL_PATH:?Set MEDIADEDUP_INCREMENTAL_PATH in .env}"
+        target: /incoming
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    stop_grace_period: 30s

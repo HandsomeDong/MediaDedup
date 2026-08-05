@@ -115,6 +115,26 @@ class Database:
         with self.transaction() as con:
             con.execute("UPDATE root_directory SET is_online=?, updated_at=CURRENT_TIMESTAMP WHERE id=?", (int(online), root_id))
 
+    def update_root_health(self, root_id: int, state: str, error: str | None = None) -> None:
+        with self.transaction() as con:
+            con.execute("""UPDATE root_directory SET health_state=?,is_online=?,last_probe_at=CURRENT_TIMESTAMP,
+                last_probe_error=?,updated_at=CURRENT_TIMESTAMP WHERE id=?""",
+                (state, int(state == "available"), error[:2000] if error else None, root_id))
+
+    def update_job_storage_state(self, job_id: int, status: str, storage_state: str,
+                                 error: str | None = None, retry_count: int = 0,
+                                 retry_delay_seconds: float | None = None) -> None:
+        if status not in {"waiting_for_storage", "retrying", "running", "paused", "failed"}:
+            raise ValueError(f"未知存储等待状态：{status}")
+        with self.transaction() as con:
+            con.execute("""UPDATE scan_job SET status=?,storage_state=?,last_storage_error=?,retry_count=?,
+                wait_started_at=CASE WHEN ?='waiting_for_storage' THEN COALESCE(wait_started_at,CURRENT_TIMESTAMP)
+                                     WHEN ?='running' THEN NULL ELSE wait_started_at END,
+                next_retry_at=CASE WHEN ? IS NULL THEN NULL ELSE datetime('now', '+' || CAST(? AS TEXT) || ' seconds') END,
+                heartbeat_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP WHERE id=?""",
+                (status, storage_state, error[:2000] if error else None, retry_count,
+                 status, status, retry_delay_seconds, retry_delay_seconds, job_id))
+
     def upsert_media(self, root_id: int, item: InventoryItem) -> tuple[int, bool]:
         """Return media id and whether content metadata changed."""
         with self.transaction() as con:
@@ -166,12 +186,15 @@ class Database:
 
     def create_project(self, name: str, path: Path) -> int:
         name = name.strip()
-        path = Path(path).resolve()
+        path = Path(path).expanduser()
+        if not path.is_absolute():
+            raise ValueError("项目路径必须是存在的绝对目录")
+        path = Path(os.path.abspath(os.path.normpath(str(path))))
         if not name:
             raise ValueError("项目名称不能为空")
-        if not path.is_absolute() or not path.is_dir():
+        if not path.is_dir():
             raise ValueError("项目路径必须是存在的绝对目录")
-        normalized = str(path).casefold() if os.name == "nt" else str(path)
+        normalized = normalize_path(path)
         volume_id, _ = get_file_identity(path)
         root_id = self.upsert_root(path, normalize_path(path), volume_id, path.is_dir())
         with self.transaction() as con:
@@ -239,12 +262,15 @@ class Database:
             return cursor.rowcount
 
     def update_project_path(self, project_id: int, path: Path) -> None:
-        path = Path(path).resolve()
-        if not path.is_absolute() or not path.is_dir():
+        path = Path(path).expanduser()
+        if not path.is_absolute():
+            raise ValueError("请选择存在的绝对目录")
+        path = Path(os.path.abspath(os.path.normpath(str(path))))
+        if not path.is_dir():
             raise ValueError("请选择存在的绝对目录")
         volume_id, _ = get_file_identity(path)
         root_id = self.upsert_root(path, normalize_path(path), volume_id, True)
-        normalized = str(path).casefold() if os.name == "nt" else str(path)
+        normalized = normalize_path(path)
         with self.transaction() as con:
             con.execute("""UPDATE scan_project SET path=?,normalized_path=?,root_id=?,is_online=1,
                            updated_at=CURRENT_TIMESTAMP WHERE id=?""", (str(path), normalized, root_id, project_id))
@@ -256,7 +282,8 @@ class Database:
     def set_project_scan_state(self, project_id: int, state: str, *, job_id: int | None = None,
                                done: int | None = None, total: int | None = None,
                                current_path: Path | str | None = None, error: str | None = None) -> None:
-        allowed_states = {"idle", "scanning", "paused", "cancelling", "cancelled", "completed", "error"}
+        allowed_states = {"idle", "scanning", "waiting_for_storage", "retrying", "paused",
+                          "cancelling", "cancelled", "completed", "error"}
         if state not in allowed_states:
             raise ValueError(f"未知项目扫描状态：{state}")
         fields = ["scan_state=?", "updated_at=CURRENT_TIMESTAMP"]
@@ -277,7 +304,19 @@ class Database:
 
     def delete_project(self, project_id: int) -> None:
         """Delete database records only; user media files are never touched."""
+        self.reconcile_task_states()
         with self.transaction() as con:
+            project = con.execute("SELECT id FROM scan_project WHERE id=?", (project_id,)).fetchone()
+            if project is None:
+                raise KeyError(project_id)
+            active = con.execute("""SELECT id,status FROM scan_job
+                WHERE (project_id=? OR target_project_id=?)
+                  AND status IN ('running','paused','waiting_for_storage','retrying','cancelling')
+                ORDER BY id DESC LIMIT 1""", (project_id, project_id)).fetchone()
+            if active is not None:
+                raise RuntimeError(
+                    f"项目仍有关联任务 #{active['id']}（{active['status']}），请先取消该任务再删除项目"
+                )
             con.execute("CREATE TEMP TABLE IF NOT EXISTS project_delete_media(media_id INTEGER PRIMARY KEY)")
             con.execute("DELETE FROM project_delete_media")
             con.execute("INSERT INTO project_delete_media SELECT media_id FROM scan_project_media WHERE project_id=?", (project_id,))
@@ -434,17 +473,49 @@ class Database:
 
     def resumable_jobs(self) -> list[sqlite3.Row]:
         with self.connect() as con:
-            return list(con.execute("SELECT * FROM scan_job WHERE status IN ('running','paused') ORDER BY id"))
+            return list(con.execute("""SELECT * FROM scan_job
+                WHERE status IN ('running','paused','waiting_for_storage','retrying') ORDER BY id"""))
 
     def recover_interrupted_jobs(self) -> int:
         """Turn jobs left running by a terminated process into explicit paused jobs."""
         with self.transaction() as con:
-            cursor = con.execute("UPDATE scan_job SET status='paused', updated_at=CURRENT_TIMESTAMP WHERE status='running'")
+            cursor = con.execute("""UPDATE scan_job SET status='paused', next_retry_at=NULL,
+                updated_at=CURRENT_TIMESTAMP
+                WHERE status IN ('running','waiting_for_storage','retrying','cancelling')""")
             con.execute("""UPDATE scan_project SET scan_state='paused',updated_at=CURRENT_TIMESTAMP
-                           WHERE scan_state IN ('scanning','cancelling')""")
+                           WHERE scan_state IN ('scanning','waiting_for_storage','retrying','cancelling')""")
             con.execute("""UPDATE scan_job_item SET state='pending',updated_at=CURRENT_TIMESTAMP
                            WHERE state='processing'""")
             return int(cursor.rowcount)
+
+    def reconcile_task_states(self) -> int:
+        """Repair legacy job/project contradictions without discarding resumable work."""
+        with self.transaction() as con:
+            # Older builds allowed Pause to rewrite a job after its scanner had
+            # already completed. Its completed phase is authoritative.
+            completed = con.execute("""UPDATE scan_job SET status='completed',
+                finished_at=COALESCE(finished_at,CURRENT_TIMESTAMP),updated_at=CURRENT_TIMESTAMP
+                WHERE status IN ('running','paused','waiting_for_storage','retrying','cancelling')
+                  AND (phase='completed' OR (
+                    total_count>0 AND processed_count>=total_count
+                    AND NOT EXISTS (SELECT 1 FROM scan_job_item i WHERE i.job_id=scan_job.id
+                        AND i.state IN ('pending','processing'))
+                  ))""").rowcount
+            # The project row is a projection of its current job, not an
+            # independent state machine.
+            con.execute("""UPDATE scan_project SET scan_state=(
+                    SELECT CASE j.status
+                        WHEN 'running' THEN 'scanning'
+                        WHEN 'failed' THEN 'error'
+                        ELSE j.status END
+                    FROM scan_job j WHERE j.id=scan_project.current_job_id),
+                current_scan_path=CASE WHEN (SELECT status FROM scan_job
+                    WHERE id=scan_project.current_job_id) IN ('completed','cancelled','failed')
+                    THEN NULL ELSE current_scan_path END,
+                updated_at=CURRENT_TIMESTAMP
+                WHERE current_job_id IS NOT NULL
+                  AND EXISTS (SELECT 1 FROM scan_job j WHERE j.id=scan_project.current_job_id)""")
+            return int(completed)
 
     def record_error(self, job_id: int | None, media_id: int | None, path: Path, stage: str, exc: BaseException) -> None:
         with self.transaction() as con:

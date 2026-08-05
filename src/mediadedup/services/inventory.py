@@ -43,7 +43,10 @@ def enumerate_files(inputs: Iterable[Path], excluded: Iterable[Path] = (), follo
             continue
         if not entry.is_dir():
             continue
-        for directory, dirs, files in os.walk(entry, followlinks=follow_symlinks):
+        def raise_walk_error(error: OSError) -> None:
+            raise error
+
+        for directory, dirs, files in os.walk(entry, followlinks=follow_symlinks, onerror=raise_walk_error):
             current = Path(directory)
             if any(_inside(current, excluded_path) for excluded_path in excluded_paths):
                 dirs.clear()

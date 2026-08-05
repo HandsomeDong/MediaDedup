@@ -10,6 +10,7 @@ from typing import Callable, Iterable
 
 from mediadedup.config import AppConfig
 from mediadedup.db import Database
+from mediadedup.domain.storage import StorageState, StorageUnavailable
 from mediadedup.features.image import ImageFeatures, extract_image_features
 from mediadedup.features.quality import image_quality, video_quality
 from mediadedup.features.signatures import full_hash, quick_signature
@@ -18,6 +19,7 @@ from mediadedup.matching import ImageMatcher, VideoMatcher
 from mediadedup.models import InventoryItem, MediaType, ScanControl
 from mediadedup.platform import get_file_identity, normalize_path
 from mediadedup.services.inventory import enumerate_files, inspect_file
+from mediadedup.infrastructure.storage_health import StorageHealthService
 
 log = logging.getLogger("mediadedup.scanner")
 
@@ -70,13 +72,66 @@ class ScanController:
 
 
 class ScanService:
-    def __init__(self, database: Database, config: AppConfig) -> None:
+    def __init__(self, database: Database, config: AppConfig,
+                 storage_health: StorageHealthService | None = None) -> None:
         self.db = database
         self.config = config
         self.image_matcher = ImageMatcher(config.matching)
         self.video_matcher = VideoMatcher(config.matching)
         self.controller = ScanController()
         self._current_job_id = 0
+        self.storage_health = storage_health or StorageHealthService(config.storage.probe_timeout_seconds)
+        self._active_storage_root: Path | None = None
+        self._active_storage_roots: list[Path] = []
+
+    def _wait_for_storage(self, root: Path, job_id: int, project_id: int | None = None) -> None:
+        started = time.monotonic()
+        attempt = 0
+        while True:
+            self.controller.checkpoint()
+            probe = self.storage_health.probe(root)
+            if probe.state is StorageState.AVAILABLE:
+                if attempt:
+                    self.db.update_job_storage_state(job_id, "running", probe.state.value, retry_count=attempt)
+                    if project_id is not None:
+                        self.db.set_project_scan_state(project_id, "scanning", job_id=job_id,
+                                                       current_path="存储已恢复，继续扫描")
+                return
+            if not probe.state.retryable:
+                raise StorageUnavailable(probe)
+            elapsed = time.monotonic() - started
+            if elapsed >= self.config.storage.max_wait_seconds:
+                self.db.update_job_storage_state(job_id, "paused", probe.state.value, probe.error, attempt)
+                if project_id is not None:
+                    self.db.set_project_scan_state(project_id, "paused", job_id=job_id,
+                                                   current_path="等待存储超时，任务已暂停", error=probe.error)
+                self.controller.suspend()
+                raise ScanSuspended()
+            delay = min(self.config.storage.initial_retry_seconds * (2 ** attempt),
+                        self.config.storage.max_retry_seconds,
+                        max(0.1, self.config.storage.max_wait_seconds - elapsed))
+            status = "waiting_for_storage" if attempt == 0 else "retrying"
+            self.db.update_job_storage_state(job_id, status, probe.state.value, probe.error, attempt, delay)
+            if project_id is not None:
+                self.db.set_project_scan_state(project_id, status, job_id=job_id,
+                                               current_path=f"存储不可用，{delay:.0f} 秒后重试", error=probe.error)
+            deadline = time.monotonic() + delay
+            while time.monotonic() < deadline:
+                self.controller.checkpoint()
+                time.sleep(min(0.25, deadline - time.monotonic()))
+            attempt += 1
+
+    def _extract_with_storage_retry(self, media_id: int, item: InventoryItem, changed: bool,
+                                    job_id: int, project_id: int | None):
+        while True:
+            try:
+                return self._extract(media_id, item, changed)
+            except (OSError, RuntimeError):
+                root = (self._root_for(item.path, self._active_storage_roots)
+                        if self._active_storage_roots else self._active_storage_root)
+                if root is None or self.storage_health.probe(root).state is StorageState.AVAILABLE:
+                    raise  # The root is healthy: this is an individual missing/corrupt file.
+                self._wait_for_storage(root, job_id, project_id)
 
     def _root_for(self, path: Path, roots: list[Path]) -> Path:
         matches = []
@@ -94,7 +149,14 @@ class ScanService:
                   add_project_id: int | None = None,
                   excluded_paths: Iterable[Path] = ()) -> tuple[int, list[tuple[int, InventoryItem, bool]]]:
         inputs = [Path(root) for root in roots]
-        roots = list({normalize_path(path if path.is_dir() else path.parent): path if path.is_dir() else path.parent for path in inputs}.values())
+        if mode == "project_full":
+            # A configured NAS root may not currently exist. Preserve the configured root itself so
+            # storage health can wait for it instead of accidentally scanning its available parent.
+            roots = list({normalize_path(path): path for path in inputs}.values())
+        else:
+            roots = list({normalize_path(path if path.is_dir() else path.parent):
+                          path if path.is_dir() else path.parent for path in inputs}.values())
+        self._active_storage_roots = roots
         job_id = self.db.create_job(mode, inputs, project_id, target_project_id)
         self._current_job_id = job_id
         initial_state = "paused" if self.controller.state is ScanControl.PAUSED else "scanning"
@@ -105,12 +167,20 @@ class ScanService:
                                            current_path="正在枚举文件")
         root_ids: dict[str, int] = {}
         for root in roots:
+            self._active_storage_root = root
+            self._wait_for_storage(root, job_id, project_id)
             volume, _ = get_file_identity(root)
-            online = root.exists()
-            root_ids[normalize_path(root)] = self.db.upsert_root(root, normalize_path(root), volume, online)
+            root_id = self.db.upsert_root(root, normalize_path(root), volume, True)
+            root_ids[normalize_path(root)] = root_id
+            self.db.update_root_health(root_id, StorageState.AVAILABLE.value)
         exclusions = [self.config.thumbnail.cache_dir, self.config.quarantine.directory, *excluded_paths]
-        files = list(enumerate_files(inputs, exclusions,
-                                    self.config.scan.follow_symlinks))
+        while True:
+            try:
+                files = list(enumerate_files(inputs, exclusions, self.config.scan.follow_symlinks))
+                break
+            except OSError:
+                for root in roots:
+                    self._wait_for_storage(root, job_id, project_id)
         self.db.update_job(job_id, "running", total=len(files))
         inventory_state = "paused" if self.controller.state is ScanControl.PAUSED else "scanning"
         if inventory_state == "paused":
@@ -223,7 +293,8 @@ class ScanService:
         for group, workers in ((images, self.config.scan.image_workers), (videos, self.config.scan.video_workers)):
             self.db.set_scan_job_items_state(job_id, (entry[0] for entry in group), "processing")
             with ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
-                futures = {executor.submit(self._extract, *entry): entry for entry in group}
+                futures = {executor.submit(self._extract_with_storage_retry, *entry, job_id, project_id): entry
+                           for entry in group}
                 for future in as_completed(futures):
                     self.controller.checkpoint()
                     media_id, item, _ = futures[future]
@@ -243,13 +314,26 @@ class ScanService:
                             self.db.add_incremental_item(batch_id, media_id, item.path, "error", [])
                     processed += 1
                     if processed % self.config.scan.batch_size == 0:
-                        self.db.update_job(job_id, "running", processed, failed, total)
+                        runtime_status = ("paused" if self.controller.state is ScanControl.PAUSED
+                                          else "running")
+                        self.db.update_job(job_id, runtime_status, processed, failed, total)
                     if progress:
                         progress(processed, total, f"提取特征 {item.path.name}")
                     if project_id is not None and (processed == 1 or processed % self.config.scan.batch_size == 0
                                                    or processed == total):
-                        self.db.set_project_scan_state(project_id, "scanning", job_id=job_id, done=processed,
+                        runtime_state = ("paused" if self.controller.state is ScanControl.PAUSED
+                                         else "scanning")
+                        self.db.set_project_scan_state(project_id, runtime_state, job_id=job_id, done=processed,
                                                        total=total, current_path=item.path)
+                    # Close the narrow race where pause is requested after the
+                    # state checks above but before their database writes.
+                    if self.controller.state is ScanControl.PAUSED:
+                        self.db.update_job(job_id, "paused", processed, failed, total)
+                        state_project = project_id or add_project_id
+                        if state_project is not None:
+                            self.db.set_project_scan_state(state_project, "paused", job_id=job_id,
+                                                           done=processed, total=total,
+                                                           current_path=item.path)
         return processed, failed
 
     @staticmethod
@@ -424,7 +508,9 @@ class ScanService:
         if not project:
             raise ValueError("扫描项目不存在")
         path = Path(project["path"])
-        if not path.is_dir():
+        # The storage-aware inventory creates a durable job before deciding that a NAS root is offline.
+        # Do not short-circuit here: transient unmounts must enter WAITING_FOR_STORAGE/RETRYING.
+        if False and not path.is_dir():
             self.db.set_project_online(project_id, False)
             self.db.set_project_scan_state(project_id, "error", error=f"项目路径不存在：{path}")
             raise FileNotFoundError(f"项目路径不存在：{path}")
@@ -447,6 +533,8 @@ class ScanService:
         self.controller.resume()
         self.db.reset_processing_scan_items(job_id)
         pending_rows = self.db.list_pending_scan_items(job_id)
+        self._active_storage_roots = [Path(value) for value in json.loads(row["roots_json"])]
+        self._active_storage_root = self._active_storage_roots[0] if self._active_storage_roots else None
         pending = [(int(item["media_id"]), self._item_from_media_row(item), True) for item in pending_rows]
         counts = self.db.scan_job_item_counts(job_id)
         processed, failed = counts["completed"] + counts["error"], counts["error"]

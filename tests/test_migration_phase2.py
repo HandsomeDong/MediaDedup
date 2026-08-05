@@ -24,7 +24,10 @@ def test_existing_phase1_database_upgrades_without_data_loss(tmp_path: Path) -> 
     database = Database(path); database.migrate()
     with database.connect() as upgraded:
         assert upgraded.execute("SELECT file_size FROM media_item WHERE id=1").fetchone()[0] == 123
-        assert upgraded.execute("SELECT MAX(version) FROM schema_migration").fetchone()[0] == 7
+        assert upgraded.execute("SELECT MAX(version) FROM schema_migration").fetchone()[0] == 9
+        job_columns = {row[1] for row in upgraded.execute("PRAGMA table_info(scan_job)")}
+        assert {"storage_state", "wait_started_at", "next_retry_at", "retry_count",
+                "last_storage_error", "heartbeat_at"} <= job_columns
         assert upgraded.execute("SELECT COUNT(*) FROM media_quality").fetchone()[0] == 0
         assert upgraded.execute("SELECT COUNT(*) FROM project_incremental_batch").fetchone()[0] == 0
         assert upgraded.execute("SELECT COUNT(*) FROM project_scan_exclusion").fetchone()[0] == 0

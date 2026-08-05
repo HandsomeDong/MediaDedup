@@ -25,6 +25,9 @@ def test_migration_creates_required_tables_and_wal(database) -> None:
         project_columns = {row[1] for row in con.execute("PRAGMA table_info(scan_project)")}
         assert {"scan_state", "current_job_id", "scan_progress_done", "scan_progress_total",
                 "current_scan_path", "last_scan_error"} <= project_columns
+        job_columns = {row[1] for row in con.execute("PRAGMA table_info(scan_job)")}
+        assert {"storage_state", "wait_started_at", "next_retry_at", "retry_count",
+                "last_storage_error", "heartbeat_at"} <= job_columns
     database.migrate()  # migrations are repeatable, not destructive
 
 

@@ -7,6 +7,25 @@ video_workers = 1
 batch_size = 32
 follow_symlinks = false
 
+[storage]
+probe_timeout_seconds = 5.0
+initial_retry_seconds = 2.0
+max_retry_seconds = 60.0
+max_wait_seconds = 1800.0
+# These are paths visible to the backend, not paths on the browser computer.
+# Docker example: ["/media"]
+# Windows NAS example: ["Z:/Media"] or ["//nas/share"]
+media_browse_roots = []
+# External files waiting for incremental duplicate checking.
+# Docker example: ["/incoming"]
+incremental_browse_roots = []
+
+# Optional mappings used by the Windows WebView client. Keys are backend roots;
+# values are UNC roots reachable from the Windows desktop.
+[storage.windows_path_mappings]
+# "/media" = "\\\\192.168.1.20\\Media"
+# "/incoming" = "\\\\192.168.1.20\\Incoming"
+
 [matching]
 image_candidate_limit = 60
 image_local_candidate_limit = 20

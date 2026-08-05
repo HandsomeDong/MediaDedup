@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import sys
+import json
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,6 +28,17 @@ class ScanConfig:
     video_workers: int = 1
     batch_size: int = 32
     follow_symlinks: bool = False
+
+
+@dataclass(slots=True)
+class StorageConfig:
+    probe_timeout_seconds: float = 5.0
+    initial_retry_seconds: float = 2.0
+    max_retry_seconds: float = 60.0
+    max_wait_seconds: float = 1800.0
+    media_browse_roots: list[str] = field(default_factory=list)
+    incremental_browse_roots: list[str] = field(default_factory=list)
+    windows_path_mappings: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -88,6 +100,7 @@ class QuarantineConfig:
 class AppConfig:
     database_path: Path = field(default_factory=lambda: app_data_dir() / "mediadedup.db")
     scan: ScanConfig = field(default_factory=ScanConfig)
+    storage: StorageConfig = field(default_factory=StorageConfig)
     matching: MatchingConfig = field(default_factory=MatchingConfig)
     privacy: PrivacyConfig = field(default_factory=PrivacyConfig)
     thumbnail: ThumbnailConfig = field(default_factory=ThumbnailConfig)
@@ -104,7 +117,8 @@ class AppConfig:
         db = raw.get("database", {})
         if db.get("path"):
             config.database_path = Path(db["path"]).expanduser()
-        for section, obj in (("scan", config.scan), ("matching", config.matching), ("privacy", config.privacy)):
+        for section, obj in (("scan", config.scan), ("storage", config.storage),
+                             ("matching", config.matching), ("privacy", config.privacy)):
             for key, value in raw.get(section, {}).items():
                 if hasattr(obj, key):
                     setattr(obj, key, value)
@@ -138,6 +152,10 @@ class AppConfig:
         path.parent.mkdir(parents=True, exist_ok=True)
         def boolean(value: bool) -> str:
             return "true" if value else "false"
+        mapping_lines = "\n".join(
+            f"{json.dumps(server_root, ensure_ascii=False)} = {json.dumps(client_root, ensure_ascii=False)}"
+            for server_root, client_root in self.storage.windows_path_mappings.items()
+        )
         text = f'''[database]
 path = "{self.database_path.as_posix()}"
 
@@ -146,6 +164,17 @@ image_workers = {self.scan.image_workers}
 video_workers = {self.scan.video_workers}
 batch_size = {self.scan.batch_size}
 follow_symlinks = {boolean(self.scan.follow_symlinks)}
+
+[storage]
+probe_timeout_seconds = {self.storage.probe_timeout_seconds}
+initial_retry_seconds = {self.storage.initial_retry_seconds}
+max_retry_seconds = {self.storage.max_retry_seconds}
+max_wait_seconds = {self.storage.max_wait_seconds}
+media_browse_roots = {json.dumps(self.storage.media_browse_roots, ensure_ascii=False)}
+incremental_browse_roots = {json.dumps(self.storage.incremental_browse_roots, ensure_ascii=False)}
+
+[storage.windows_path_mappings]
+{mapping_lines}
 
 [matching]
 image_candidate_limit = {self.matching.image_candidate_limit}

@@ -1,0 +1,156 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from mediadedup.api.server import create_api_app
+from mediadedup.models import InventoryItem, MatchResult, MediaType
+from mediadedup.platform import normalize_path
+from mediadedup.runtime import create_services
+
+
+def _media(services, root: Path, name: str, color: tuple[int, int, int]) -> tuple[int, Path]:
+    path = root / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (80, 60), color).save(path)
+    stat = path.stat()
+    root_id = services.database.upsert_root(root, normalize_path(root), "test")
+    item = InventoryItem(path, normalize_path(path), path.suffix.lower(), MediaType.IMAGE,
+                         stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, "test", name)
+    return services.database.upsert_media(root_id, item)[0], path
+
+
+def test_web_api_exposes_original_project_management_actions(tmp_path: Path) -> None:
+    services = create_services(data_root=tmp_path / "data", bootstrap_path=tmp_path / "bootstrap.toml")
+    project_root = tmp_path / "项目"
+    excluded_file = project_root / "缓存" / "封面.jpg"
+    excluded_file.parent.mkdir(parents=True)
+    excluded_file.write_bytes(b"x")
+    project_id = services.database.create_project("项目管理", project_root)
+    client = TestClient(create_api_app(services))
+
+    added = client.post(f"/api/v1/projects/{project_id}/exclusions",
+                        json={"paths": [str(excluded_file)], "path_type": "file"})
+    assert added.status_code == 200 and added.json()["added"] == 1
+    rows = client.get(f"/api/v1/projects/{project_id}/exclusions").json()
+    assert rows[0]["absolute_path"] == str(excluded_file)
+    removed = client.request("DELETE", f"/api/v1/projects/{project_id}/exclusions",
+                             json={"ids": [rows[0]["id"]]})
+    assert removed.json()["removed"] == 1
+    paths = {route.path for route in client.app.routes}
+    assert {"/api/v1/projects/{project_id}/recycle-paths",
+            "/api/v1/projects/{project_id}/add-paths",
+            "/api/v1/tasks/jobs/{job_id}/pause",
+            "/api/v1/tasks/jobs/{job_id}/resume",
+            "/api/v1/tasks/jobs/{job_id}/cancel"} <= paths
+
+
+def test_web_duplicate_preview_grouping_ignore_and_cleanup(tmp_path: Path) -> None:
+    services = create_services(data_root=tmp_path / "data", bootstrap_path=tmp_path / "bootstrap.toml")
+    left_id, left = _media(services, tmp_path / "media", "A/左.jpg", (220, 30, 20))
+    right_id, right = _media(services, tmp_path / "media", "B/右.jpg", (210, 35, 25))
+    match_id = services.database.save_match(MatchResult(
+        left_id, right_id, "same_source", .94, "recompressed", "测试依据"))
+    client = TestClient(create_api_app(services))
+
+    raw = client.get("/api/v1/duplicates").json()
+    grouped = client.get("/api/v1/duplicates?view=grouped").json()
+    assert raw[0]["id"] == match_id and grouped[0]["count"] == 1
+    detail = client.get(f"/api/v1/duplicates/{match_id}").json()
+    assert detail["left_path"] == str(left) and detail["right_path"] == str(right)
+    thumbnail = client.get(f"/api/v1/media/{left_id}/thumbnail?blurred=true")
+    assert thumbnail.status_code == 200 and thumbnail.headers["content-type"] == "image/jpeg"
+
+    ignored = client.post("/api/v1/duplicates/ignore", json={"ids": [match_id]})
+    assert ignored.json()["ignored"] == 1 and client.get("/api/v1/duplicates").json() == []
+    assert left.exists() and right.exists()
+
+
+def test_web_quarantine_restore_errors_and_cache_actions(tmp_path: Path) -> None:
+    services = create_services(data_root=tmp_path / "data", bootstrap_path=tmp_path / "bootstrap.toml")
+    left_id, left = _media(services, tmp_path / "media", "left.jpg", (1, 2, 3))
+    right_id, _right = _media(services, tmp_path / "media", "right.jpg", (1, 2, 4))
+    match_id = services.database.save_match(MatchResult(
+        left_id, right_id, "same_source", .93, "resize", "test"))
+    client = TestClient(create_api_app(services))
+
+    quarantined = client.post("/api/v1/duplicates/quarantine",
+                              json={"match_id": match_id, "side": "A"})
+    assert quarantined.status_code == 200 and not left.exists()
+    item_id = quarantined.json()["quarantine_id"]
+    assert client.get("/api/v1/quarantine").json()[0]["status"] == "quarantined"
+    restored = client.post(f"/api/v1/quarantine/{item_id}/restore")
+    assert restored.status_code == 200 and Path(restored.json()["restored_path"]).exists()
+    assert client.get("/api/v1/audit").json()
+
+    services.database.record_error(None, left_id, left, "feature", ValueError("broken"))
+    error_id = client.get("/api/v1/errors").json()[0]["id"]
+    assert client.delete(f"/api/v1/errors/{error_id}").json()["deleted"]
+    assert client.post("/api/v1/cache/clear").json()["cleared"]
+
+
+def test_web_live_updates_use_sse_without_periodic_full_page_repaint() -> None:
+    script = (Path(__file__).resolve().parents[1] / "src" / "mediadedup" / "web" /
+              "assets" / "app.js").read_text(encoding="utf-8")
+    stylesheet = (Path(__file__).resolve().parents[1] / "src" / "mediadedup" / "web" /
+                  "assets" / "app.css").read_text(encoding="utf-8")
+    assert "new EventSource('/api/v1/events')" in script
+    assert "function morphNode" in script
+    assert "updateContentSmoothly" in script
+    assert "}, 3000);" not in script
+    assert "openProjectDialog('create')" in script
+    assert "/storage/browse?path=" in script
+    assert "/storage/incremental-roots" in script
+    assert "scope=${scope}" in script
+    assert "media_location_mode" not in script
+    assert "后端可访问的媒体根目录" in script
+    assert "增量查重根目录" in script
+    assert "默认缩略图预览" in script
+    assert "blur_previews:blurPreviews" in script
+    assert "clear===undefined?!state.blurPreviews" in script
+    assert "windows_path_mappings:windowsMappings" in script
+    assert "revealOrCopyPath" in script
+    assert "revealBothSides" in script
+    assert "同时打开 A、B 所在文件夹" in script
+    assert "previewing-row" in script
+    assert ".duplicate-inspector .preview-media>img" in stylesheet
+    assert "object-fit:contain!important" in stylesheet
+    assert "window.pywebview.api.reveal_path" in script
+    assert "/storage/windows-client-path" in script
+    assert "打开${subject}所在文件夹" in script
+    assert "function windowsFolderFileUrl" in script
+    assert "file:///${drive}" in script
+    assert "Windows 访问路径（盘符或 SMB）" in script
+    assert "window.open(fileUrl,'_blank')" in script
+    assert "若被浏览器拦截，文件夹路径已复制" in script
+    assert "`/tasks/jobs/${job.id}/pause`" in script
+    assert "`/tasks/jobs/${job.id}/resume`" in script
+    assert "`/tasks/jobs/${job.id}/cancel`" in script
+    assert "canPause" in script and "canResume" in script and "canCancel" in script
+    assert "duplicates-workspace" in script
+    assert "duplicate-inspector" in script
+    assert "duplicate-actions" in script
+    assert "function syncGroupCheckbox" in script
+    assert "input.indeterminate=false" in script
+    assert "group.querySelectorAll('.group-items .duplicate-check')" in script
+    assert "openIncrementalPicker" in script
+    assert "browseIncrementalPath" in script
+    assert "openProjectActionPicker" in script
+    assert "browseProjectActionPath" in script
+    assert "commitProjectActionPicker" in script
+    assert "`/projects/${picker.projectId}/browse?path=" in script
+    assert "promptPaths" not in script
+    assert "选择当前整个文件夹" in script
+    assert "data.files||[]" in script
+    # Backticks inside the settings template literal are interpreted as
+    # JavaScript delimiters and previously caused `media is not defined`.
+    assert "容器路径 `/media`" not in script
+    assert "<code>/media</code>" in script
+    assert "<code>/incoming</code>" in script
+    # Native modal dialogs use the browser top layer, so the toast must be
+    # moved inside the active dialog rather than relying on z-index alone.
+    assert "document.querySelectorAll('dialog[open]')" in script
+    assert "host.appendChild(element)" in script
+    assert "nameInput.focus()" in script
