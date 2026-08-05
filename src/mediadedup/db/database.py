@@ -1,0 +1,503 @@
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import queue
+import sqlite3
+import threading
+from concurrent.futures import Future
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any, Callable, Iterable, Iterator
+
+from mediadedup.models import InventoryItem, MatchResult
+from mediadedup.platform import get_file_identity, normalize_path
+
+
+class Database:
+    """SQLite data layer. Writes can be serialized through one writer thread."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._write_queue: queue.Queue[tuple[Callable[[sqlite3.Connection], Any], Future[Any]] | None] = queue.Queue()
+        self._writer: threading.Thread | None = None
+
+    def connect(self) -> sqlite3.Connection:
+        connection = sqlite3.connect(self.path, timeout=30, isolation_level=None)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute("PRAGMA foreign_keys=ON")
+        connection.execute("PRAGMA synchronous=NORMAL")
+        connection.execute("PRAGMA busy_timeout=30000")
+        return connection
+
+    def migrate(self) -> None:
+        migration_dir = Path(__file__).parent / "migrations"
+        with self.connect() as connection:
+            connection.execute("CREATE TABLE IF NOT EXISTS schema_migration (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)")
+            applied = {row[0] for row in connection.execute("SELECT version FROM schema_migration")}
+            for file in sorted(migration_dir.glob("[0-9][0-9][0-9]_*.sql")):
+                version = int(file.name.split("_", 1)[0])
+                if version in applied:
+                    continue
+                script = file.read_text(encoding="utf-8")
+                try:
+                    connection.executescript(f"BEGIN IMMEDIATE;\n{script}\nINSERT INTO schema_migration(version) VALUES ({version});\nCOMMIT;")
+                except Exception:
+                    connection.rollback()
+                    raise
+
+    @contextlib.contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        connection = self.connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            yield connection
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    def start_writer(self) -> None:
+        if self._writer and self._writer.is_alive():
+            return
+        self._writer = threading.Thread(target=self._writer_loop, name="sqlite-writer", daemon=True)
+        self._writer.start()
+
+    def _writer_loop(self) -> None:
+        connection = self.connect()
+        try:
+            while True:
+                entry = self._write_queue.get()
+                if entry is None:
+                    break
+                operation, future = entry
+                try:
+                    connection.execute("BEGIN IMMEDIATE")
+                    result = operation(connection)
+                    connection.commit()
+                    future.set_result(result)
+                except BaseException as exc:
+                    connection.rollback()
+                    future.set_exception(exc)
+        finally:
+            connection.close()
+
+    def submit_write(self, operation: Callable[[sqlite3.Connection], Any]) -> Future[Any]:
+        self.start_writer()
+        future: Future[Any] = Future()
+        self._write_queue.put((operation, future))
+        return future
+
+    def close(self) -> None:
+        if self._writer and self._writer.is_alive():
+            self._write_queue.put(None)
+            self._writer.join(timeout=10)
+
+    def upsert_root(self, path: Path, normalized_path: str, volume_id: str | None, online: bool = True) -> int:
+        with self.transaction() as con:
+            con.execute(
+                """INSERT INTO root_directory(path, normalized_path, device_or_volume_id, is_online, last_seen_at)
+                   VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+                   ON CONFLICT(normalized_path) DO UPDATE SET path=excluded.path,
+                   device_or_volume_id=excluded.device_or_volume_id, is_online=excluded.is_online,
+                   last_seen_at=CASE WHEN excluded.is_online THEN CURRENT_TIMESTAMP ELSE root_directory.last_seen_at END,
+                   updated_at=CURRENT_TIMESTAMP""",
+                (str(path), normalized_path, volume_id, int(online)),
+            )
+            return int(con.execute("SELECT id FROM root_directory WHERE normalized_path=?", (normalized_path,)).fetchone()[0])
+
+    def set_root_online(self, root_id: int, online: bool) -> None:
+        with self.transaction() as con:
+            con.execute("UPDATE root_directory SET is_online=?, updated_at=CURRENT_TIMESTAMP WHERE id=?", (int(online), root_id))
+
+    def upsert_media(self, root_id: int, item: InventoryItem) -> tuple[int, bool]:
+        """Return media id and whether content metadata changed."""
+        with self.transaction() as con:
+            previous = con.execute("SELECT * FROM media_item WHERE normalized_path=?", (item.normalized_path,)).fetchone()
+            if previous is None and item.file_identity:
+                previous = con.execute(
+                    "SELECT * FROM media_item WHERE device_or_volume_id=? AND file_identity=?",
+                    (item.device_or_volume_id, item.file_identity),
+                ).fetchone()
+            changed = previous is None or previous["scan_status"] != "featured" or any((
+                previous["file_size"] != item.file_size,
+                previous["modified_time_ns"] != item.modified_time_ns,
+                (previous["file_identity"] or "") != (item.file_identity or ""),
+            ))
+            values = (
+                root_id, str(item.path), item.normalized_path, item.media_type.value, item.extension,
+                item.file_size, item.modified_time_ns, item.created_time_ns, item.device_or_volume_id,
+                item.file_identity, item.width, item.height, item.duration_ms, item.fps, item.bitrate,
+                item.codec, "pending" if changed and item.readable else ("inventoried" if item.readable else "error"),
+                int(item.readable),
+            )
+            if previous:
+                con.execute(
+                    """UPDATE media_item SET root_id=?,path=?,normalized_path=?,media_type=?,extension=?,file_size=?,
+                    modified_time_ns=?,created_time_ns=?,device_or_volume_id=?,file_identity=?,width=?,height=?,
+                    duration_ms=?,fps=?,bitrate=?,codec=?,scan_status=?,is_available=?,last_seen_at=CURRENT_TIMESTAMP,
+                    updated_at=CURRENT_TIMESTAMP WHERE id=?""",
+                    values + (previous["id"],),
+                )
+                return int(previous["id"]), changed
+            cursor = con.execute(
+                """INSERT INTO media_item(root_id,path,normalized_path,media_type,extension,file_size,modified_time_ns,
+                created_time_ns,device_or_volume_id,file_identity,width,height,duration_ms,fps,bitrate,codec,scan_status,
+                is_available) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", values,
+            )
+            return int(cursor.lastrowid), True
+
+    def create_job(self, mode: str, roots: list[Path], project_id: int | None = None,
+                   target_project_id: int | None = None) -> int:
+        with self.transaction() as con:
+            cursor = con.execute(
+                "INSERT INTO scan_job(mode,status,roots_json,started_at,project_id,target_project_id) VALUES (?, 'running', ?, CURRENT_TIMESTAMP, ?, ?)",
+                (mode, json.dumps([str(p) for p in roots], ensure_ascii=False), project_id, target_project_id),
+            )
+            return int(cursor.lastrowid)
+
+    def create_project(self, name: str, path: Path) -> int:
+        name = name.strip()
+        path = Path(path).resolve()
+        if not name:
+            raise ValueError("项目名称不能为空")
+        if not path.is_absolute() or not path.is_dir():
+            raise ValueError("项目路径必须是存在的绝对目录")
+        normalized = str(path).casefold() if os.name == "nt" else str(path)
+        volume_id, _ = get_file_identity(path)
+        root_id = self.upsert_root(path, normalize_path(path), volume_id, path.is_dir())
+        with self.transaction() as con:
+            cursor = con.execute(
+                """INSERT INTO scan_project(name,path,normalized_path,root_id,is_online)
+                   VALUES (?,?,?,?,?)""", (name, str(path), normalized, root_id, int(path.is_dir())))
+            return int(cursor.lastrowid)
+
+    def list_projects(self) -> list[sqlite3.Row]:
+        with self.connect() as con:
+            return list(con.execute("SELECT * FROM scan_project ORDER BY name COLLATE NOCASE"))
+
+    def get_project(self, project_id: int) -> sqlite3.Row | None:
+        with self.connect() as con:
+            return con.execute("SELECT * FROM scan_project WHERE id=?", (project_id,)).fetchone()
+
+    def rename_project(self, project_id: int, name: str) -> bool:
+        """Rename only the database project label; paths and media are untouched."""
+        name = name.strip()
+        if not name:
+            raise ValueError("项目名称不能为空")
+        try:
+            with self.transaction() as con:
+                cursor = con.execute(
+                    "UPDATE scan_project SET name=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    (name, project_id),
+                )
+                if cursor.rowcount == 0:
+                    raise ValueError("项目不存在或已被删除")
+                return True
+        except sqlite3.IntegrityError as exc:
+            raise ValueError(f"项目名称已存在：{name}") from exc
+
+    def add_project_exclusion(self, project_id: int, relative_path: Path, path_type: str) -> int:
+        if path_type not in {"file", "folder"}:
+            raise ValueError("排除项类型必须是文件或文件夹")
+        display_path = os.path.normpath(str(relative_path))
+        if display_path in {"", "."}:
+            raise ValueError("不能排除整个项目根目录")
+        normalized = os.path.normcase(display_path) if os.name == "nt" else display_path
+        with self.transaction() as con:
+            con.execute("""INSERT INTO project_scan_exclusion
+                (project_id,relative_path,normalized_relative_path,path_type) VALUES (?,?,?,?)
+                ON CONFLICT(project_id,normalized_relative_path) DO UPDATE SET
+                relative_path=excluded.relative_path,path_type=excluded.path_type""",
+                (project_id, display_path, normalized, path_type))
+            row = con.execute("""SELECT id FROM project_scan_exclusion
+                WHERE project_id=? AND normalized_relative_path=?""", (project_id, normalized)).fetchone()
+            return int(row[0])
+
+    def list_project_exclusions(self, project_id: int) -> list[sqlite3.Row]:
+        with self.connect() as con:
+            return list(con.execute("""SELECT * FROM project_scan_exclusion WHERE project_id=?
+                ORDER BY path_type DESC,relative_path""", (project_id,)))
+
+    def remove_project_exclusions(self, project_id: int, exclusion_ids: Iterable[int]) -> int:
+        ids = [int(value) for value in exclusion_ids]
+        if not ids:
+            return 0
+        placeholders = ",".join("?" for _ in ids)
+        with self.transaction() as con:
+            cursor = con.execute(
+                f"DELETE FROM project_scan_exclusion WHERE project_id=? AND id IN ({placeholders})",
+                (project_id, *ids))
+            return cursor.rowcount
+
+    def update_project_path(self, project_id: int, path: Path) -> None:
+        path = Path(path).resolve()
+        if not path.is_absolute() or not path.is_dir():
+            raise ValueError("请选择存在的绝对目录")
+        volume_id, _ = get_file_identity(path)
+        root_id = self.upsert_root(path, normalize_path(path), volume_id, True)
+        normalized = str(path).casefold() if os.name == "nt" else str(path)
+        with self.transaction() as con:
+            con.execute("""UPDATE scan_project SET path=?,normalized_path=?,root_id=?,is_online=1,
+                           updated_at=CURRENT_TIMESTAMP WHERE id=?""", (str(path), normalized, root_id, project_id))
+
+    def set_project_online(self, project_id: int, online: bool) -> None:
+        with self.transaction() as con:
+            con.execute("UPDATE scan_project SET is_online=?,updated_at=CURRENT_TIMESTAMP WHERE id=?", (int(online), project_id))
+
+    def set_project_scan_state(self, project_id: int, state: str, *, job_id: int | None = None,
+                               done: int | None = None, total: int | None = None,
+                               current_path: Path | str | None = None, error: str | None = None) -> None:
+        allowed_states = {"idle", "scanning", "paused", "cancelling", "cancelled", "completed", "error"}
+        if state not in allowed_states:
+            raise ValueError(f"未知项目扫描状态：{state}")
+        fields = ["scan_state=?", "updated_at=CURRENT_TIMESTAMP"]
+        values: list[Any] = [state]
+        for field, value in (("current_job_id", job_id), ("scan_progress_done", done),
+                             ("scan_progress_total", total), ("current_scan_path", current_path)):
+            if value is not None:
+                fields.append(f"{field}=?"); values.append(str(value) if field == "current_scan_path" else value)
+        if error is not None:
+            fields.append("last_scan_error=?"); values.append(error[:2000])
+        elif state in {"scanning", "completed"}:
+            fields.append("last_scan_error=NULL")
+        if state in {"completed", "cancelled"}:
+            fields.append("current_scan_path=NULL")
+        values.append(project_id)
+        with self.transaction() as con:
+            con.execute(f"UPDATE scan_project SET {', '.join(fields)} WHERE id=?", values)
+
+    def delete_project(self, project_id: int) -> None:
+        """Delete database records only; user media files are never touched."""
+        with self.transaction() as con:
+            con.execute("CREATE TEMP TABLE IF NOT EXISTS project_delete_media(media_id INTEGER PRIMARY KEY)")
+            con.execute("DELETE FROM project_delete_media")
+            con.execute("INSERT INTO project_delete_media SELECT media_id FROM scan_project_media WHERE project_id=?", (project_id,))
+            con.execute("DELETE FROM scan_project WHERE id=?", (project_id,))
+            con.execute("""DELETE FROM media_item WHERE id IN (SELECT media_id FROM project_delete_media)
+                           AND NOT EXISTS (SELECT 1 FROM scan_project_media pm WHERE pm.media_id=media_item.id)""")
+            con.execute("DROP TABLE project_delete_media")
+
+    def link_project_media(self, project_id: int, media_id: int, job_id: int) -> None:
+        with self.transaction() as con:
+            con.execute("""INSERT INTO scan_project_media(project_id,media_id,last_seen_job_id,is_available)
+                           VALUES (?,?,?,1) ON CONFLICT(project_id,media_id) DO UPDATE SET
+                           last_seen_job_id=excluded.last_seen_job_id,is_available=1,last_seen_at=CURRENT_TIMESTAMP""",
+                        (project_id, media_id, job_id))
+
+    def finalize_project_inventory(self, project_id: int, job_id: int) -> None:
+        with self.transaction() as con:
+            con.execute("""UPDATE scan_project_media SET is_available=0
+                           WHERE project_id=? AND COALESCE(last_seen_job_id,0)<>?""", (project_id, job_id))
+            stats = con.execute("""SELECT COUNT(*),COALESCE(SUM(m.file_size),0),
+                SUM(CASE WHEN m.media_type='image' THEN 1 ELSE 0 END),
+                SUM(CASE WHEN m.media_type='video' THEN 1 ELSE 0 END),
+                SUM(CASE WHEN m.media_type='animated' THEN 1 ELSE 0 END),
+                SUM(CASE WHEN m.scan_status='error' THEN 1 ELSE 0 END)
+                FROM scan_project_media pm JOIN media_item m ON m.id=pm.media_id
+                WHERE pm.project_id=? AND pm.is_available=1""", (project_id,)).fetchone()
+            con.execute("""UPDATE scan_project SET is_online=1,total_count=?,total_bytes=?,image_count=?,video_count=?,
+                           animated_count=?,unreadable_count=?,last_scan_job_id=?,last_scanned_at=CURRENT_TIMESTAMP,
+                           updated_at=CURRENT_TIMESTAMP WHERE id=?""",
+                        tuple(int(value or 0) for value in stats) + (job_id, project_id))
+
+    def refresh_project_stats(self, project_id: int, job_id: int | None = None) -> None:
+        """Recalculate aggregates without marking any unselected project media unavailable."""
+        with self.transaction() as con:
+            stats = con.execute("""SELECT COUNT(*),COALESCE(SUM(m.file_size),0),
+                SUM(CASE WHEN m.media_type='image' THEN 1 ELSE 0 END),
+                SUM(CASE WHEN m.media_type='video' THEN 1 ELSE 0 END),
+                SUM(CASE WHEN m.media_type='animated' THEN 1 ELSE 0 END),
+                SUM(CASE WHEN m.scan_status='error' THEN 1 ELSE 0 END)
+                FROM scan_project_media pm JOIN media_item m ON m.id=pm.media_id
+                WHERE pm.project_id=? AND pm.is_available=1 AND m.is_available=1""", (project_id,)).fetchone()
+            con.execute("""UPDATE scan_project SET total_count=?,total_bytes=?,image_count=?,video_count=?,
+                animated_count=?,unreadable_count=?,last_scan_job_id=COALESCE(?,last_scan_job_id),
+                last_scanned_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP WHERE id=?""",
+                tuple(int(value or 0) for value in stats) + (job_id, project_id))
+
+    def create_incremental_batch(self, project_id: int, mode: str, roots: list[Path]) -> int:
+        with self.transaction() as con:
+            cursor = con.execute("""INSERT INTO project_incremental_batch(project_id,mode,status,roots_json)
+                VALUES (?,?,'running',?)""", (project_id, mode, json.dumps([str(p) for p in roots], ensure_ascii=False)))
+            return int(cursor.lastrowid)
+
+    def set_incremental_batch_job(self, batch_id: int, job_id: int) -> None:
+        with self.transaction() as con:
+            con.execute("UPDATE project_incremental_batch SET scan_job_id=? WHERE id=?", (job_id, batch_id))
+
+    def finish_incremental_batch(self, batch_id: int, status: str) -> None:
+        with self.transaction() as con:
+            totals = con.execute("""SELECT COUNT(*),COALESCE(SUM(match_count),0)
+                FROM project_incremental_item WHERE batch_id=?""", (batch_id,)).fetchone()
+            con.execute("""UPDATE project_incremental_batch SET status=?,total_count=?,duplicate_count=?,
+                completed_at=CURRENT_TIMESTAMP WHERE id=?""", (status, int(totals[0]), int(totals[1]), batch_id))
+
+    def add_incremental_item(self, batch_id: int, media_id: int, path: Path, status: str,
+                             match_ids: list[tuple[int, int]]) -> None:
+        with self.transaction() as con:
+            con.execute("""INSERT OR REPLACE INTO project_incremental_item
+                (batch_id,media_id,source_path,status,match_count) VALUES (?,?,?,?,?)""",
+                (batch_id, media_id, str(path), status, len(match_ids)))
+            con.executemany("""INSERT OR IGNORE INTO project_incremental_match
+                (batch_id,duplicate_match_id,source_media_id,project_media_id) VALUES (?,?,?,?)""",
+                [(batch_id, match_id, media_id, project_media_id) for match_id, project_media_id in match_ids])
+
+    def list_incremental_batches(self, project_id: int | None = None) -> list[sqlite3.Row]:
+        with self.connect() as con:
+            query = """SELECT b.*,p.name project_name FROM project_incremental_batch b
+                JOIN scan_project p ON p.id=b.project_id"""
+            params: tuple[Any, ...] = ()
+            if project_id is not None:
+                query += " WHERE b.project_id=?"; params = (project_id,)
+            return list(con.execute(query + " ORDER BY b.id DESC", params))
+
+    def list_incremental_matches(self, batch_id: int, minimum_similarity: float = 0.0) -> list[sqlite3.Row]:
+        with self.connect() as con:
+            return list(con.execute("""SELECT x.duplicate_match_id id,d.similarity,d.similarity_level,d.duplicate_type,d.evidence,
+                s.path source_path,p.path project_path,x.source_media_id,x.project_media_id
+                FROM project_incremental_match x JOIN duplicate_match d ON d.id=x.duplicate_match_id
+                JOIN media_item s ON s.id=x.source_media_id JOIN media_item p ON p.id=x.project_media_id
+                WHERE x.batch_id=? AND (d.similarity_level='exact' OR d.similarity>=?)
+                ORDER BY d.updated_at DESC,d.id DESC""", (batch_id, minimum_similarity)))
+
+    def update_job(self, job_id: int, status: str, processed: int | None = None, failed: int | None = None, total: int | None = None) -> None:
+        fields = ["status=?", "updated_at=CURRENT_TIMESTAMP"]
+        values: list[Any] = [status]
+        for name, value in (("processed_count", processed), ("failed_count", failed), ("total_count", total)):
+            if value is not None:
+                fields.append(f"{name}=?")
+                values.append(value)
+        if status in {"completed", "cancelled", "failed"}:
+            fields.append("finished_at=CURRENT_TIMESTAMP")
+        values.append(job_id)
+        with self.transaction() as con:
+            con.execute(f"UPDATE scan_job SET {', '.join(fields)} WHERE id=?", values)
+
+    def resumable_jobs(self) -> list[sqlite3.Row]:
+        with self.connect() as con:
+            return list(con.execute("SELECT * FROM scan_job WHERE status IN ('running','paused') ORDER BY id"))
+
+    def recover_interrupted_jobs(self) -> int:
+        """Turn jobs left running by a terminated process into explicit paused jobs."""
+        with self.transaction() as con:
+            cursor = con.execute("UPDATE scan_job SET status='paused', updated_at=CURRENT_TIMESTAMP WHERE status='running'")
+            con.execute("""UPDATE scan_project SET scan_state='paused',updated_at=CURRENT_TIMESTAMP
+                           WHERE scan_state IN ('scanning','cancelling')""")
+            return int(cursor.rowcount)
+
+    def record_error(self, job_id: int | None, media_id: int | None, path: Path, stage: str, exc: BaseException) -> None:
+        with self.transaction() as con:
+            con.execute(
+                "INSERT INTO scan_error(scan_job_id,media_id,path,stage,error_type,message) VALUES (?,?,?,?,?,?)",
+                (job_id, media_id, str(path), stage, type(exc).__name__, str(exc)[:2000]),
+            )
+
+    def save_match(self, match: MatchResult) -> int | None:
+        left, right = sorted((match.left_id, match.right_id))
+        with self.transaction() as con:
+            ignored = con.execute("SELECT 1 FROM ignore_pair WHERE left_media_id=? AND right_media_id=?", (left, right)).fetchone()
+            if ignored:
+                return None
+            lr, rr = match.left_range_ms, match.right_range_ms
+            if left != match.left_id:
+                lr, rr = rr, lr
+            con.execute(
+                """INSERT INTO duplicate_match(left_media_id,right_media_id,similarity,similarity_level,duplicate_type,evidence,
+                left_start_ms,left_end_ms,right_start_ms,right_end_ms,coverage_ratio,time_scale_ratio,average_frame_similarity,
+                local_inlier_count,local_inlier_ratio,overlap_ratio,recommendation_media_id,recommendation_reason)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(left_media_id,right_media_id) DO UPDATE SET similarity=excluded.similarity,
+                similarity_level=excluded.similarity_level,duplicate_type=excluded.duplicate_type,evidence=excluded.evidence,
+                left_start_ms=excluded.left_start_ms,left_end_ms=excluded.left_end_ms,right_start_ms=excluded.right_start_ms,
+                right_end_ms=excluded.right_end_ms,coverage_ratio=excluded.coverage_ratio,time_scale_ratio=excluded.time_scale_ratio,
+                average_frame_similarity=excluded.average_frame_similarity,local_inlier_count=excluded.local_inlier_count,
+                local_inlier_ratio=excluded.local_inlier_ratio,overlap_ratio=excluded.overlap_ratio,
+                recommendation_media_id=excluded.recommendation_media_id,recommendation_reason=excluded.recommendation_reason,
+                updated_at=CURRENT_TIMESTAMP""",
+                (left, right, match.score, match.level, match.duplicate_type, match.evidence,
+                 lr[0] if lr else None, lr[1] if lr else None, rr[0] if rr else None, rr[1] if rr else None,
+                 match.coverage_ratio, match.time_scale_ratio, match.average_frame_similarity,
+                 match.local_inlier_count, match.local_inlier_ratio, match.overlap_ratio,
+                 match.recommendation_media_id, match.recommendation_reason),
+            )
+            return int(con.execute("SELECT id FROM duplicate_match WHERE left_media_id=? AND right_media_id=?",
+                                   (left, right)).fetchone()[0])
+
+    def save_media_quality(self, media_id: int, **values: Any) -> None:
+        allowed = {"sharpness", "compression_score", "black_border_ratio", "watermark_score", "has_audio", "reencode_score", "is_corrupt"}
+        data = {key: value for key, value in values.items() if key in allowed}
+        defaults = {"sharpness": None, "compression_score": None, "black_border_ratio": 0.0,
+                    "watermark_score": 0.0, "has_audio": None, "reencode_score": None, "is_corrupt": 0}
+        defaults.update(data)
+        with self.transaction() as con:
+            con.execute("""INSERT INTO media_quality(media_id,sharpness,compression_score,black_border_ratio,watermark_score,
+                has_audio,reencode_score,is_corrupt) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(media_id) DO UPDATE SET
+                sharpness=excluded.sharpness,compression_score=excluded.compression_score,
+                black_border_ratio=excluded.black_border_ratio,watermark_score=MAX(media_quality.watermark_score,excluded.watermark_score),
+                has_audio=excluded.has_audio,reencode_score=excluded.reencode_score,is_corrupt=excluded.is_corrupt,
+                updated_at=CURRENT_TIMESTAMP""", (media_id, defaults["sharpness"], defaults["compression_score"],
+                defaults["black_border_ratio"], defaults["watermark_score"], defaults["has_audio"],
+                defaults["reencode_score"], defaults["is_corrupt"]))
+
+    def record_audit(self, action: str, source: Path, destination: Path | None, success: bool,
+                     error: str | None = None, quarantine_item_id: int | None = None) -> None:
+        with self.transaction() as con:
+            con.execute("""INSERT INTO file_audit_log(action,source_path,destination_path,success,error_message,quarantine_item_id)
+                           VALUES (?,?,?,?,?,?)""", (action, str(source), str(destination) if destination else None,
+                           int(success), error[:2000] if error else None, quarantine_item_id))
+
+    def list_quarantine(self) -> list[sqlite3.Row]:
+        with self.connect() as con:
+            return list(con.execute("SELECT * FROM quarantine_item ORDER BY operation_at DESC,id DESC"))
+
+    def get_quarantine(self, item_id: int) -> sqlite3.Row | None:
+        with self.connect() as con:
+            return con.execute("SELECT * FROM quarantine_item WHERE id=?", (item_id,)).fetchone()
+
+    def get_match(self, match_id: int) -> sqlite3.Row | None:
+        with self.connect() as con:
+            return con.execute("""SELECT d.*,l.path left_path,l.media_type left_type,l.width left_width,l.height left_height,
+                l.duration_ms left_duration,l.fps left_fps,l.bitrate left_bitrate,l.codec left_codec,
+                r.path right_path,r.media_type right_type,r.width right_width,r.height right_height,
+                r.duration_ms right_duration,r.fps right_fps,r.bitrate right_bitrate,r.codec right_codec
+                FROM duplicate_match d JOIN media_item l ON l.id=d.left_media_id JOIN media_item r ON r.id=d.right_media_id
+                WHERE d.id=?""", (match_id,)).fetchone()
+
+    def delete_match(self, match_id: int) -> bool:
+        """Delete one duplicate decision record without touching either media file."""
+        with self.transaction() as con:
+            cursor = con.execute("DELETE FROM duplicate_match WHERE id=?", (match_id,))
+            return cursor.rowcount > 0
+
+    def clear_matches(self) -> int:
+        """Delete all duplicate decision records without touching media or ignore rules."""
+        with self.transaction() as con:
+            count = int(con.execute("SELECT COUNT(*) FROM duplicate_match").fetchone()[0])
+            con.execute("DELETE FROM duplicate_match")
+            return count
+
+    def list_matches(self, limit: int = 500, minimum_similarity: float = 0.0) -> list[sqlite3.Row]:
+        with self.connect() as con:
+            return list(con.execute(
+                """SELECT d.*, l.path left_path, l.file_size left_size, l.width left_width, l.height left_height,
+                l.duration_ms left_duration, r.path right_path, r.file_size right_size, r.width right_width,
+                r.height right_height, r.duration_ms right_duration FROM duplicate_match d
+                JOIN media_item l ON l.id=d.left_media_id JOIN media_item r ON r.id=d.right_media_id
+                WHERE d.similarity_level='exact' OR d.similarity>=?
+                ORDER BY d.updated_at DESC,d.id DESC LIMIT ?""", (minimum_similarity, limit)))
+
+    def delete_scan_error(self, error_id: int) -> bool:
+        with self.transaction() as con:
+            return con.execute("DELETE FROM scan_error WHERE id=?", (error_id,)).rowcount > 0
+
+    def clear_scan_errors(self) -> int:
+        with self.transaction() as con:
+            count = int(con.execute("SELECT COUNT(*) FROM scan_error").fetchone()[0])
+            con.execute("DELETE FROM scan_error")
+            return count

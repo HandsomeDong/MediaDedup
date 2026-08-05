@@ -1,0 +1,55 @@
+[database]
+path = "~/.mediadedup/mediadedup.db"
+
+[scan]
+image_workers = 4
+video_workers = 1
+batch_size = 32
+follow_symlinks = false
+
+[matching]
+image_candidate_limit = 60
+image_local_candidate_limit = 20
+image_matching_profile = "balanced"
+image_same_source_score = 0.86
+image_possible_edit_score = 0.68
+image_visually_similar_score = 0.52
+phash_same_source_distance = 10
+video_candidate_limit = 40
+video_frame_distance = 12
+video_min_sequence_ratio = 0.55
+video_max_frames = 24
+video_sampling_profile = "extreme"
+scene_change_enabled = false
+full_hash_small_mb = 64
+local_feature_enabled = true
+local_max_features = 1600
+local_ratio_test = 0.75
+local_min_matches = 12
+local_min_inliers = 8
+local_min_inlier_ratio = 0.35
+local_min_overlap_ratio = 0.22
+local_min_hull_ratio = 0.025
+local_min_axis_span = 0.20
+local_min_grid_cells = 3
+local_min_content_similarity = 0.50
+image_bucket_segment_radius = 1
+scene_threshold = 0.32
+scene_max_candidates = 0
+video_alignment_max_cells = 20000
+video_speed_min = 0.88
+video_speed_max = 1.12
+display_similarity_threshold = 0.80
+compare_same_directory_files = false
+
+[privacy]
+blur_previews = true
+hide_paths_in_logs = false
+clear_thumbnails_on_exit = false
+
+[thumbnail]
+cache_dir = "~/.mediadedup/thumbnails"
+max_size_mb = 512
+
+[quarantine]
+directory = "~/.mediadedup/quarantine"

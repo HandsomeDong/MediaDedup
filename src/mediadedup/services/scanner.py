@@ -1,0 +1,424 @@
+from __future__ import annotations
+
+import logging
+import json
+import threading
+import time
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from pathlib import Path
+from typing import Callable, Iterable
+
+from mediadedup.config import AppConfig
+from mediadedup.db import Database
+from mediadedup.features.image import ImageFeatures, extract_image_features
+from mediadedup.features.quality import image_quality, video_quality
+from mediadedup.features.signatures import full_hash, quick_signature
+from mediadedup.features.video import VideoFeatures, extract_video_features
+from mediadedup.matching import ImageMatcher, VideoMatcher
+from mediadedup.models import InventoryItem, MediaType, ScanControl
+from mediadedup.platform import get_file_identity, normalize_path
+from mediadedup.services.inventory import enumerate_files, inspect_file
+
+log = logging.getLogger("mediadedup.scanner")
+
+
+class ScanCancelled(Exception):
+    pass
+
+
+class ScanSuspended(Exception):
+    """Stop current workers while preserving a resumable database job."""
+
+
+class ScanController:
+    def __init__(self) -> None:
+        self._condition = threading.Condition()
+        self._state = ScanControl.RUNNING
+
+    @property
+    def state(self) -> ScanControl:
+        with self._condition:
+            return self._state
+
+    def pause(self) -> None:
+        with self._condition:
+            self._state = ScanControl.PAUSED
+
+    def resume(self) -> None:
+        with self._condition:
+            self._state = ScanControl.RUNNING
+            self._condition.notify_all()
+
+    def cancel(self) -> None:
+        with self._condition:
+            self._state = ScanControl.CANCELLED
+            self._condition.notify_all()
+
+    def suspend(self) -> None:
+        with self._condition:
+            self._state = ScanControl.SUSPENDED
+            self._condition.notify_all()
+
+    def checkpoint(self) -> None:
+        with self._condition:
+            while self._state is ScanControl.PAUSED:
+                self._condition.wait(timeout=0.5)
+            if self._state is ScanControl.CANCELLED:
+                raise ScanCancelled()
+            if self._state is ScanControl.SUSPENDED:
+                raise ScanSuspended()
+
+
+class ScanService:
+    def __init__(self, database: Database, config: AppConfig) -> None:
+        self.db = database
+        self.config = config
+        self.image_matcher = ImageMatcher(config.matching)
+        self.video_matcher = VideoMatcher(config.matching)
+        self.controller = ScanController()
+        self._current_job_id = 0
+
+    def _root_for(self, path: Path, roots: list[Path]) -> Path:
+        matches = []
+        for root in roots:
+            try:
+                if Path(normalize_path(path)).is_relative_to(Path(normalize_path(root))):
+                    matches.append(root)
+            except ValueError:
+                continue
+        return max(matches, key=lambda value: len(str(value)), default=path.parent)
+
+    def inventory(self, roots: Iterable[Path], mode: str = "full",
+                  progress: Callable[[int, int, str], None] | None = None,
+                  project_id: int | None = None, target_project_id: int | None = None,
+                  add_project_id: int | None = None,
+                  excluded_paths: Iterable[Path] = ()) -> tuple[int, list[tuple[int, InventoryItem, bool]]]:
+        inputs = [Path(root) for root in roots]
+        roots = list({normalize_path(path if path.is_dir() else path.parent): path if path.is_dir() else path.parent for path in inputs}.values())
+        job_id = self.db.create_job(mode, inputs, project_id, target_project_id)
+        self._current_job_id = job_id
+        initial_state = "paused" if self.controller.state is ScanControl.PAUSED else "scanning"
+        if initial_state == "paused":
+            self.db.update_job(job_id, "paused")
+        if project_id is not None:
+            self.db.set_project_scan_state(project_id, initial_state, job_id=job_id, done=0, total=0,
+                                           current_path="正在枚举文件")
+        root_ids: dict[str, int] = {}
+        for root in roots:
+            volume, _ = get_file_identity(root)
+            online = root.exists()
+            root_ids[normalize_path(root)] = self.db.upsert_root(root, normalize_path(root), volume, online)
+        exclusions = [self.config.thumbnail.cache_dir, self.config.quarantine.directory, *excluded_paths]
+        files = list(enumerate_files(inputs, exclusions,
+                                    self.config.scan.follow_symlinks))
+        self.db.update_job(job_id, "running", total=len(files))
+        inventory_state = "paused" if self.controller.state is ScanControl.PAUSED else "scanning"
+        if inventory_state == "paused":
+            self.db.update_job(job_id, "paused", total=len(files))
+        if project_id is not None:
+            self.db.set_project_scan_state(project_id, inventory_state, job_id=job_id, done=0, total=len(files),
+                                           current_path="盘点文件")
+        items: list[tuple[int, InventoryItem, bool]] = []
+        for index, path in enumerate(files, start=1):
+            self.controller.checkpoint()
+            item = inspect_file(path)
+            root = self._root_for(path, roots)
+            media_id, changed = self.db.upsert_media(root_ids[normalize_path(root)], item)
+            link_project_id = project_id if project_id is not None else add_project_id
+            if link_project_id is not None:
+                self.db.link_project_media(link_project_id, media_id, job_id)
+            if target_project_id is not None and add_project_id is None and item.readable and item.media_type is not MediaType.UNSUPPORTED:
+                changed = True  # A scoped comparison must run even if this external file was seen globally before.
+            items.append((media_id, item, changed))
+            if not item.readable:
+                self.db.record_error(job_id, media_id, path, "inventory", ValueError(item.error or "无法读取"))
+                if item.media_type is not MediaType.UNSUPPORTED:
+                    self.db.save_media_quality(media_id, is_corrupt=1)
+            if progress:
+                progress(index, len(files), f"盘点 {path.name}")
+            if project_id is not None and (index == 1 or index % self.config.scan.batch_size == 0 or index == len(files)):
+                runtime_state = "paused" if self.controller.state is ScanControl.PAUSED else "scanning"
+                self.db.set_project_scan_state(project_id, runtime_state, job_id=job_id, done=index,
+                                               total=len(files), current_path=path)
+        if project_id is not None:
+            self.db.finalize_project_inventory(project_id, job_id)
+        return job_id, items
+
+    def _extract(self, media_id: int, item: InventoryItem, changed: bool) -> tuple[int, InventoryItem, object | None, bytes | None, bytes | None, bool]:
+        self.controller.checkpoint()
+        if not changed or not item.readable or item.media_type is MediaType.UNSUPPORTED:
+            return media_id, item, None, None, None, True
+        before = item.path.stat()
+        quick = quick_signature(item.path)
+        feature: object | None
+        if item.media_type in {MediaType.IMAGE, MediaType.ANIMATED}:
+            feature = extract_image_features(item.path)
+        elif item.media_type is MediaType.VIDEO:
+            metadata, feature = extract_video_features(item.path, self.config.matching.video_max_frames,
+                                                       self.config.matching.scene_threshold,
+                                                       self.config.matching.scene_max_candidates,
+                                                       self.config.matching.scene_change_enabled,
+                                                       self.controller.checkpoint)
+            for key in ("width", "height", "duration_ms", "fps", "bitrate", "codec"):
+                setattr(item, key, metadata[key])
+        else:
+            feature = None
+        after = item.path.stat()
+        if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+            raise RuntimeError("文件在扫描期间发生变化或被替换")
+        # Small files are cheap to confirm; collision groups are confirmed in persistence.
+        complete = full_hash(item.path) if item.file_size <= self.config.matching.full_hash_small_mb * 1024 * 1024 else None
+        return media_id, item, feature, quick, complete, False
+
+    def _persist_result(self, result: tuple[int, InventoryItem, object | None, bytes | None, bytes | None, bool],
+                        target_project_id: int | None = None) -> list[tuple[int, int]]:
+        media_id, item, feature, quick, complete, skipped = result
+        if skipped:
+            return []
+        if isinstance(feature, ImageFeatures):
+            self.db.save_media_quality(media_id, **image_quality(item.path, feature))
+        elif isinstance(feature, VideoFeatures):
+            metadata = {"width": item.width or 0, "height": item.height or 0, "fps": item.fps or 0,
+                        "bitrate": item.bitrate or 0}
+            self.db.save_media_quality(media_id, **video_quality(metadata, feature))
+        with self.db.transaction() as con:
+            if complete is None and quick is not None:
+                collision = con.execute("SELECT path FROM media_item WHERE quick_signature=? AND id<>? LIMIT 1", (quick, media_id)).fetchone()
+                if collision:
+                    complete = full_hash(item.path)
+                    other_hash = full_hash(Path(collision["path"]))
+                    con.execute("UPDATE media_item SET full_hash=? WHERE path=?", (other_hash, collision["path"]))
+            con.execute("""UPDATE media_item SET quick_signature=?,full_hash=COALESCE(?,full_hash),width=?,height=?,duration_ms=?,
+                        fps=?,bitrate=?,codec=?,scan_status='featured',feature_version=?,updated_at=CURRENT_TIMESTAMP WHERE id=?""",
+                        (quick, complete, item.width, item.height, item.duration_ms, item.fps, item.bitrate, item.codec,
+                         int(getattr(feature, "feature_version", 1)), media_id))
+            if item.media_type in {MediaType.IMAGE, MediaType.ANIMATED}:
+                self.image_matcher.save_feature(con, media_id, feature)  # type: ignore[arg-type]
+                matches = self.image_matcher.find_matches(con, media_id, feature, quick, complete, item.path,
+                                                          target_project_id)  # type: ignore[arg-type]
+            else:
+                self.video_matcher.save_feature(con, media_id, feature)  # type: ignore[arg-type]
+                matches = self.video_matcher.find_matches(con, media_id, feature, item.duration_ms or 0, quick, complete,
+                                                          target_project_id, item.path)  # type: ignore[arg-type]
+        saved: list[tuple[int, int]] = []
+        for match in matches:
+            if match.level != "exact" and match.score < self.config.matching.display_similarity_threshold:
+                continue
+            match_id = self.db.save_match(match)
+            if match_id is not None:
+                other_id = match.right_id if match.left_id == media_id else match.left_id
+                saved.append((match_id, other_id))
+        return saved
+
+    def scan(self, roots: Iterable[Path], mode: str = "full",
+             progress: Callable[[int, int, str], None] | None = None,
+             project_id: int | None = None, target_project_id: int | None = None,
+             add_project_id: int | None = None, batch_id: int | None = None,
+             excluded_paths: Iterable[Path] = ()) -> int:
+        job_id = 0
+        self._current_job_id = 0
+        processed = failed = 0
+        try:
+            job_id, items = self.inventory(roots, mode, progress, project_id, target_project_id,
+                                           add_project_id, excluded_paths)
+            if batch_id is not None:
+                self.db.set_incremental_batch_job(batch_id, job_id)
+            pending = [entry for entry in items if entry[2] and entry[1].readable and entry[1].media_type is not MediaType.UNSUPPORTED]
+            if batch_id is not None:
+                pending_ids = {entry[0] for entry in pending}
+                for media_id, item, _changed in items:
+                    if media_id not in pending_ids:
+                        status = "added" if add_project_id is not None and item.readable else ("unique" if item.readable else "error")
+                        self.db.add_incremental_item(batch_id, media_id, item.path, status, [])
+            images = [entry for entry in pending if entry[1].media_type in {MediaType.IMAGE, MediaType.ANIMATED}]
+            videos = [entry for entry in pending if entry[1].media_type is MediaType.VIDEO]
+            for group, workers in ((images, self.config.scan.image_workers), (videos, self.config.scan.video_workers)):
+                with ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
+                    futures = {executor.submit(self._extract, *entry): entry for entry in group}
+                    for future in as_completed(futures):
+                        self.controller.checkpoint()
+                        media_id, item, _ = futures[future]
+                        try:
+                            matches = self._persist_result(future.result(), target_project_id)
+                            if batch_id is not None:
+                                status = "added" if add_project_id is not None else ("duplicate" if matches else "unique")
+                                self.db.add_incremental_item(batch_id, media_id, item.path, status, matches)
+                        except Exception as exc:
+                            failed += 1
+                            self.db.record_error(job_id, media_id, item.path, "feature", exc)
+                            with self.db.transaction() as con:
+                                con.execute("UPDATE media_item SET scan_status='error' WHERE id=?", (media_id,))
+                            if batch_id is not None:
+                                self.db.add_incremental_item(batch_id, media_id, item.path, "error", [])
+                        processed += 1
+                        if processed % self.config.scan.batch_size == 0:
+                            self.db.update_job(job_id, "running", processed, failed)
+                        if progress:
+                            progress(processed, len(pending), f"提取特征 {item.path.name}")
+                        if project_id is not None and (processed == 1 or processed % self.config.scan.batch_size == 0
+                                                       or processed == len(pending)):
+                            self.db.set_project_scan_state(project_id, "scanning", job_id=job_id, done=processed,
+                                                           total=len(pending), current_path=item.path)
+            self.db.update_job(job_id, "completed", processed, failed)
+            if project_id is not None:
+                self.db.finalize_project_inventory(project_id, job_id)
+                self.db.set_project_scan_state(project_id, "completed", job_id=job_id, done=len(pending),
+                                               total=len(pending))
+            elif add_project_id is not None:
+                self.db.refresh_project_stats(add_project_id, job_id)
+                self.db.set_project_scan_state(add_project_id, "completed", job_id=job_id,
+                                               done=len(pending), total=len(pending))
+            if batch_id is not None:
+                self.db.finish_incremental_batch(batch_id, "completed")
+            return job_id
+        except ScanSuspended:
+            job_id = job_id or self._current_job_id
+            if job_id:
+                self.db.update_job(job_id, "paused", processed, failed)
+            if project_id is not None:
+                self.db.set_project_scan_state(project_id, "paused", job_id=job_id or None,
+                                               done=processed)
+            elif add_project_id is not None:
+                self.db.set_project_scan_state(add_project_id, "paused", job_id=job_id or None,
+                                               done=processed)
+            return job_id
+        except ScanCancelled:
+            job_id = job_id or self._current_job_id
+            if job_id:
+                self.db.update_job(job_id, "cancelled", processed, failed)
+            if project_id is not None:
+                self.db.set_project_scan_state(project_id, "cancelled", job_id=job_id or None,
+                                               done=processed)
+            elif add_project_id is not None:
+                self.db.set_project_scan_state(add_project_id, "cancelled", job_id=job_id or None, done=processed)
+            if batch_id is not None:
+                self.db.finish_incremental_batch(batch_id, "cancelled")
+            return job_id
+        except Exception as exc:
+            job_id = job_id or self._current_job_id
+            if job_id:
+                self.db.update_job(job_id, "failed", processed, failed)
+            if project_id is not None:
+                self.db.set_project_scan_state(project_id, "error", job_id=job_id or None,
+                                               done=processed, error=f"{type(exc).__name__}: {exc}")
+            elif add_project_id is not None:
+                self.db.set_project_scan_state(add_project_id, "error", job_id=job_id or None,
+                                               done=processed, error=f"{type(exc).__name__}: {exc}")
+            if batch_id is not None:
+                self.db.finish_incremental_batch(batch_id, "failed")
+            raise
+
+    def incremental_scan(self, paths: Iterable[Path], progress: Callable[[int, int, str], None] | None = None) -> int:
+        return self.scan(paths, "incremental", progress)
+
+    def project_incremental_scan(self, project_id: int, paths: Iterable[Path],
+                                 progress: Callable[[int, int, str], None] | None = None) -> int:
+        project = self._online_project(project_id)
+        inputs = [Path(path) for path in paths]
+        batch_id = self.db.create_incremental_batch(project_id, "compare", inputs)
+        self.scan(inputs, "project_incremental", progress, target_project_id=int(project["id"]), batch_id=batch_id)
+        return batch_id
+
+    def add_paths_to_project(self, project_id: int, paths: Iterable[Path],
+                             progress: Callable[[int, int, str], None] | None = None) -> int:
+        project = self._online_project(project_id)
+        inputs = self._validate_add_paths(project, paths)
+        batch_id = self.db.create_incremental_batch(project_id, "add", inputs)
+        self.db.set_project_scan_state(project_id, "scanning", done=0, total=0, current_path="追加项目文件")
+        self.scan(inputs, "project_add", progress, target_project_id=project_id,
+                  add_project_id=project_id, batch_id=batch_id,
+                  excluded_paths=self.project_exclusion_paths(project_id))
+        return batch_id
+
+    def add_project_exclusions(self, project_id: int, paths: Iterable[Path], path_type: str) -> int:
+        """Validate and persist project-relative scan exclusions without touching media files."""
+        project = self._online_project(project_id)
+        project_root = Path(project["path"]).resolve(strict=True)
+        selected = [Path(path).resolve(strict=True) for path in paths]
+        if not selected:
+            raise ValueError("没有选择要排除的文件或文件夹")
+        for path in selected:
+            if path == project_root or not path.is_relative_to(project_root):
+                raise ValueError(f"排除项必须位于当前项目目录内，且不能是项目根目录：{path}")
+            if path_type == "file" and not path.is_file():
+                raise ValueError(f"所选路径不是文件：{path}")
+            if path_type == "folder" and not path.is_dir():
+                raise ValueError(f"所选路径不是文件夹：{path}")
+        for path in selected:
+            self.db.add_project_exclusion(project_id, path.relative_to(project_root), path_type)
+        return len(selected)
+
+    def project_exclusion_paths(self, project_id: int) -> list[Path]:
+        project = self.db.get_project(project_id)
+        if not project:
+            raise ValueError("扫描项目不存在")
+        root = Path(project["path"])
+        return [root / row["relative_path"] for row in self.db.list_project_exclusions(project_id)]
+
+    def validate_add_paths(self, project_id: int, paths: Iterable[Path]) -> list[Path]:
+        """Public write-free preflight used by the UI before it asks for confirmation."""
+        return self._validate_add_paths(self._online_project(project_id), paths)
+
+    def _validate_add_paths(self, project, paths: Iterable[Path]) -> list[Path]:
+        """Perform a write-free recursive containment preflight before creating a batch or job."""
+        project_root = Path(project["path"]).resolve(strict=True)
+        inputs = [Path(path).resolve(strict=True) for path in paths]
+        if not inputs:
+            raise ValueError("没有选择要加入项目的文件或文件夹")
+
+        def ensure_inside(path: Path) -> None:
+            if path != project_root and not path.is_relative_to(project_root):
+                raise ValueError(f"所选内容不在当前项目目录中：{path}\n项目目录：{project_root}")
+
+        for path in inputs:
+            ensure_inside(path)
+        files = list(enumerate_files(inputs, [self.config.thumbnail.cache_dir, self.config.quarantine.directory],
+                                     self.config.scan.follow_symlinks))
+        for file_path in files:
+            ensure_inside(file_path.resolve(strict=True))
+        return inputs
+
+    def _online_project(self, project_id: int):
+        project = self.db.get_project(project_id)
+        if not project:
+            raise ValueError("扫描项目不存在")
+        if not Path(project["path"]).is_dir():
+            self.db.set_project_online(project_id, False)
+            raise FileNotFoundError(f"项目路径不存在：{project['path']}")
+        return project
+
+    def scan_project(self, project_id: int, progress: Callable[[int, int, str], None] | None = None) -> int:
+        project = self.db.get_project(project_id)
+        if not project:
+            raise ValueError("扫描项目不存在")
+        path = Path(project["path"])
+        if not path.is_dir():
+            self.db.set_project_online(project_id, False)
+            self.db.set_project_scan_state(project_id, "error", error=f"项目路径不存在：{path}")
+            raise FileNotFoundError(f"项目路径不存在：{path}")
+        return self.scan([path], "project_full", progress, project_id,
+                         excluded_paths=self.project_exclusion_paths(project_id))
+
+    def retry_errors(self, job_id: int) -> int:
+        with self.db.connect() as con:
+            paths = [Path(row[0]) for row in con.execute("SELECT DISTINCT path FROM scan_error WHERE scan_job_id=? AND resolved=0", (job_id,))]
+        return self.incremental_scan(paths)
+
+    def resume_job(self, job_id: int, progress: Callable[[int, int, str], None] | None = None) -> int:
+        with self.db.connect() as con:
+            row = con.execute("SELECT roots_json,status,project_id,target_project_id,mode FROM scan_job WHERE id=?", (job_id,)).fetchone()
+            batch = con.execute("SELECT id,mode FROM project_incremental_batch WHERE scan_job_id=?", (job_id,)).fetchone()
+        if not row or row["status"] not in {"running", "paused"}:
+            raise ValueError("任务不存在或不可恢复")
+        roots = [Path(value) for value in json.loads(row["roots_json"])]
+        self.db.update_job(job_id, "cancelled")
+        self.controller.resume()
+        if batch:
+            target = int(row["target_project_id"])
+            add_project_id = target if batch["mode"] == "add" else None
+            return self.scan(roots, "resume", progress, target_project_id=target,
+                             add_project_id=add_project_id, batch_id=int(batch["id"]),
+                             excluded_paths=self.project_exclusion_paths(target) if add_project_id else ())
+        project_id = row["project_id"]
+        return self.scan(roots, "resume", progress, project_id,
+                         excluded_paths=self.project_exclusion_paths(int(project_id)) if project_id else ())

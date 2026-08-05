@@ -1,0 +1,29 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+from mediadedup.models import MediaType
+from mediadedup.services.inventory import enumerate_files, inspect_file, quick_inventory
+
+
+def test_inventory_counts_and_unreadable(source_image: Path, tmp_path: Path) -> None:
+    broken = tmp_path / "broken.jpg"; broken.write_bytes(b"broken")
+    unsupported = tmp_path / "note.xyz"; unsupported.write_text("x", encoding="utf-8")
+    summary = quick_inventory([tmp_path])
+    assert summary.image_count == 2
+    assert summary.unsupported_count == 1
+    assert summary.unreadable_count == 1
+    assert summary.estimated_feature_bytes > 0
+
+
+def test_missing_file_is_unreadable(tmp_path: Path) -> None:
+    item = inspect_file(tmp_path / "moved while scanning.jpg")
+    assert not item.readable and item.media_type is MediaType.IMAGE
+
+
+def test_enumeration_excludes_individual_files_and_folders(tmp_path: Path) -> None:
+    keep = tmp_path / "保留.jpg"; keep.write_bytes(b"keep")
+    excluded_file = tmp_path / "排除.jpg"; excluded_file.write_bytes(b"skip")
+    excluded_folder = tmp_path / "排除目录"; excluded_folder.mkdir()
+    nested = excluded_folder / "里面.jpg"; nested.write_bytes(b"nested")
+    assert list(enumerate_files([tmp_path], [excluded_file, excluded_folder])) == [keep]
