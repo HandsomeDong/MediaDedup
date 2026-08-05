@@ -13,7 +13,8 @@ def test_migration_creates_required_tables_and_wal(database) -> None:
     required = {"media_item", "scan_job", "image_feature", "video_feature", "duplicate_match",
                 "ignore_pair", "scan_error", "root_directory", "app_setting", "scan_project", "scan_project_media",
                 "media_quality", "quarantine_item", "file_audit_log", "project_incremental_batch",
-                "project_incremental_item", "project_incremental_match", "project_scan_exclusion"}
+                "project_incremental_item", "project_incremental_match", "project_scan_exclusion",
+                "scan_job_item"}
     with database.connect() as con:
         tables = {row[0] for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert required <= tables
@@ -35,6 +36,8 @@ def test_unchanged_file_is_skipped_and_changed_file_requeued(database, tmp_path:
     media_id, changed = database.upsert_media(root, item); assert changed
     with database.transaction() as con: con.execute("UPDATE media_item SET scan_status='featured' WHERE id=?", (media_id,))
     _, changed = database.upsert_media(root, item); assert not changed
+    with database.connect() as con:
+        assert con.execute("SELECT scan_status FROM media_item WHERE id=?", (media_id,)).fetchone()[0] == "featured"
     item.file_size = 4
     _, changed = database.upsert_media(root, item); assert changed
 

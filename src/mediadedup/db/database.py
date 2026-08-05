@@ -129,11 +129,14 @@ class Database:
                 previous["modified_time_ns"] != item.modified_time_ns,
                 (previous["file_identity"] or "") != (item.file_identity or ""),
             ))
+            next_status = ("pending" if changed and item.readable
+                           else (previous["scan_status"] if previous and item.readable else
+                                 ("inventoried" if item.readable else "error")))
             values = (
                 root_id, str(item.path), item.normalized_path, item.media_type.value, item.extension,
                 item.file_size, item.modified_time_ns, item.created_time_ns, item.device_or_volume_id,
                 item.file_identity, item.width, item.height, item.duration_ms, item.fps, item.bitrate,
-                item.codec, "pending" if changed and item.readable else ("inventoried" if item.readable else "error"),
+                item.codec, next_status,
                 int(item.readable),
             )
             if previous:
@@ -379,6 +382,56 @@ class Database:
         with self.transaction() as con:
             con.execute(f"UPDATE scan_job SET {', '.join(fields)} WHERE id=?", values)
 
+    def set_job_phase(self, job_id: int, phase: str) -> None:
+        if phase not in {"inventory", "features", "completed"}:
+            raise ValueError(f"未知扫描阶段：{phase}")
+        with self.transaction() as con:
+            con.execute("UPDATE scan_job SET phase=?,updated_at=CURRENT_TIMESTAMP WHERE id=?", (phase, job_id))
+
+    def add_scan_job_items(self, job_id: int, entries: Iterable[tuple[int, Path]]) -> None:
+        rows = [(job_id, int(media_id), str(path)) for media_id, path in entries]
+        if not rows:
+            return
+        with self.transaction() as con:
+            con.executemany("""INSERT INTO scan_job_item(job_id,media_id,path,state)
+                VALUES (?,?,?,'pending') ON CONFLICT(job_id,media_id) DO UPDATE SET
+                path=excluded.path,updated_at=CURRENT_TIMESTAMP""", rows)
+
+    def set_scan_job_items_state(self, job_id: int, media_ids: Iterable[int], state: str,
+                                 error: str | None = None) -> None:
+        if state not in {"pending", "processing", "completed", "error"}:
+            raise ValueError(f"未知任务文件状态：{state}")
+        ids = [int(value) for value in media_ids]
+        if not ids:
+            return
+        placeholders = ",".join("?" for _ in ids)
+        with self.transaction() as con:
+            con.execute(f"""UPDATE scan_job_item SET state=?,error_message=?,updated_at=CURRENT_TIMESTAMP
+                WHERE job_id=? AND media_id IN ({placeholders})""", (state, error[:2000] if error else None,
+                                                                      job_id, *ids))
+
+    def reset_processing_scan_items(self, job_id: int | None = None) -> int:
+        with self.transaction() as con:
+            if job_id is None:
+                cursor = con.execute("""UPDATE scan_job_item SET state='pending',updated_at=CURRENT_TIMESTAMP
+                    WHERE state='processing'""")
+            else:
+                cursor = con.execute("""UPDATE scan_job_item SET state='pending',updated_at=CURRENT_TIMESTAMP
+                    WHERE job_id=? AND state='processing'""", (job_id,))
+            return cursor.rowcount
+
+    def list_pending_scan_items(self, job_id: int) -> list[sqlite3.Row]:
+        with self.connect() as con:
+            return list(con.execute("""SELECT j.media_id,j.path,m.* FROM scan_job_item j
+                JOIN media_item m ON m.id=j.media_id
+                WHERE j.job_id=? AND j.state='pending' ORDER BY j.rowid""", (job_id,)))
+
+    def scan_job_item_counts(self, job_id: int) -> dict[str, int]:
+        with self.connect() as con:
+            counts = {str(row[0]): int(row[1]) for row in con.execute(
+                "SELECT state,COUNT(*) FROM scan_job_item WHERE job_id=? GROUP BY state", (job_id,))}
+        return {state: counts.get(state, 0) for state in ("pending", "processing", "completed", "error")}
+
     def resumable_jobs(self) -> list[sqlite3.Row]:
         with self.connect() as con:
             return list(con.execute("SELECT * FROM scan_job WHERE status IN ('running','paused') ORDER BY id"))
@@ -389,6 +442,8 @@ class Database:
             cursor = con.execute("UPDATE scan_job SET status='paused', updated_at=CURRENT_TIMESTAMP WHERE status='running'")
             con.execute("""UPDATE scan_project SET scan_state='paused',updated_at=CURRENT_TIMESTAMP
                            WHERE scan_state IN ('scanning','cancelling')""")
+            con.execute("""UPDATE scan_job_item SET state='pending',updated_at=CURRENT_TIMESTAMP
+                           WHERE state='processing'""")
             return int(cursor.rowcount)
 
     def record_error(self, job_id: int | None, media_id: int | None, path: Path, stage: str, exc: BaseException) -> None:

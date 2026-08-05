@@ -210,6 +210,57 @@ class ScanService:
                 saved.append((match_id, other_id))
         return saved
 
+    def _process_feature_items(self, job_id: int, pending: list[tuple[int, InventoryItem, bool]],
+                               progress: Callable[[int, int, str], None] | None,
+                               project_id: int | None, target_project_id: int | None,
+                               add_project_id: int | None, batch_id: int | None) -> tuple[int, int]:
+        counts = self.db.scan_job_item_counts(job_id)
+        processed = counts["completed"] + counts["error"]
+        failed = counts["error"]
+        total = processed + len(pending)
+        images = [entry for entry in pending if entry[1].media_type in {MediaType.IMAGE, MediaType.ANIMATED}]
+        videos = [entry for entry in pending if entry[1].media_type is MediaType.VIDEO]
+        for group, workers in ((images, self.config.scan.image_workers), (videos, self.config.scan.video_workers)):
+            self.db.set_scan_job_items_state(job_id, (entry[0] for entry in group), "processing")
+            with ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
+                futures = {executor.submit(self._extract, *entry): entry for entry in group}
+                for future in as_completed(futures):
+                    self.controller.checkpoint()
+                    media_id, item, _ = futures[future]
+                    try:
+                        matches = self._persist_result(future.result(), target_project_id)
+                        self.db.set_scan_job_items_state(job_id, [media_id], "completed")
+                        if batch_id is not None:
+                            status = "added" if add_project_id is not None else ("duplicate" if matches else "unique")
+                            self.db.add_incremental_item(batch_id, media_id, item.path, status, matches)
+                    except Exception as exc:
+                        failed += 1
+                        self.db.set_scan_job_items_state(job_id, [media_id], "error", str(exc))
+                        self.db.record_error(job_id, media_id, item.path, "feature", exc)
+                        with self.db.transaction() as con:
+                            con.execute("UPDATE media_item SET scan_status='error' WHERE id=?", (media_id,))
+                        if batch_id is not None:
+                            self.db.add_incremental_item(batch_id, media_id, item.path, "error", [])
+                    processed += 1
+                    if processed % self.config.scan.batch_size == 0:
+                        self.db.update_job(job_id, "running", processed, failed, total)
+                    if progress:
+                        progress(processed, total, f"提取特征 {item.path.name}")
+                    if project_id is not None and (processed == 1 or processed % self.config.scan.batch_size == 0
+                                                   or processed == total):
+                        self.db.set_project_scan_state(project_id, "scanning", job_id=job_id, done=processed,
+                                                       total=total, current_path=item.path)
+        return processed, failed
+
+    @staticmethod
+    def _item_from_media_row(row) -> InventoryItem:
+        return InventoryItem(
+            Path(row["path"]), row["normalized_path"], row["extension"], MediaType(row["media_type"]),
+            int(row["file_size"] or 0), int(row["modified_time_ns"] or 0), int(row["created_time_ns"] or 0),
+            row["device_or_volume_id"], row["file_identity"], row["width"], row["height"],
+            row["duration_ms"], row["fps"], row["bitrate"], row["codec"], readable=bool(row["is_available"]),
+        )
+
     def scan(self, roots: Iterable[Path], mode: str = "full",
              progress: Callable[[int, int, str], None] | None = None,
              project_id: int | None = None, target_project_id: int | None = None,
@@ -224,42 +275,19 @@ class ScanService:
             if batch_id is not None:
                 self.db.set_incremental_batch_job(batch_id, job_id)
             pending = [entry for entry in items if entry[2] and entry[1].readable and entry[1].media_type is not MediaType.UNSUPPORTED]
+            self.db.add_scan_job_items(job_id, ((media_id, item.path) for media_id, item, _changed in pending))
+            self.db.set_job_phase(job_id, "features")
+            self.db.update_job(job_id, "running", 0, 0, len(pending))
             if batch_id is not None:
                 pending_ids = {entry[0] for entry in pending}
                 for media_id, item, _changed in items:
                     if media_id not in pending_ids:
                         status = "added" if add_project_id is not None and item.readable else ("unique" if item.readable else "error")
                         self.db.add_incremental_item(batch_id, media_id, item.path, status, [])
-            images = [entry for entry in pending if entry[1].media_type in {MediaType.IMAGE, MediaType.ANIMATED}]
-            videos = [entry for entry in pending if entry[1].media_type is MediaType.VIDEO]
-            for group, workers in ((images, self.config.scan.image_workers), (videos, self.config.scan.video_workers)):
-                with ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
-                    futures = {executor.submit(self._extract, *entry): entry for entry in group}
-                    for future in as_completed(futures):
-                        self.controller.checkpoint()
-                        media_id, item, _ = futures[future]
-                        try:
-                            matches = self._persist_result(future.result(), target_project_id)
-                            if batch_id is not None:
-                                status = "added" if add_project_id is not None else ("duplicate" if matches else "unique")
-                                self.db.add_incremental_item(batch_id, media_id, item.path, status, matches)
-                        except Exception as exc:
-                            failed += 1
-                            self.db.record_error(job_id, media_id, item.path, "feature", exc)
-                            with self.db.transaction() as con:
-                                con.execute("UPDATE media_item SET scan_status='error' WHERE id=?", (media_id,))
-                            if batch_id is not None:
-                                self.db.add_incremental_item(batch_id, media_id, item.path, "error", [])
-                        processed += 1
-                        if processed % self.config.scan.batch_size == 0:
-                            self.db.update_job(job_id, "running", processed, failed)
-                        if progress:
-                            progress(processed, len(pending), f"提取特征 {item.path.name}")
-                        if project_id is not None and (processed == 1 or processed % self.config.scan.batch_size == 0
-                                                       or processed == len(pending)):
-                            self.db.set_project_scan_state(project_id, "scanning", job_id=job_id, done=processed,
-                                                           total=len(pending), current_path=item.path)
+            processed, failed = self._process_feature_items(job_id, pending, progress, project_id,
+                                                            target_project_id, add_project_id, batch_id)
             self.db.update_job(job_id, "completed", processed, failed)
+            self.db.set_job_phase(job_id, "completed")
             if project_id is not None:
                 self.db.finalize_project_inventory(project_id, job_id)
                 self.db.set_project_scan_state(project_id, "completed", job_id=job_id, done=len(pending),
@@ -274,7 +302,11 @@ class ScanService:
         except ScanSuspended:
             job_id = job_id or self._current_job_id
             if job_id:
-                self.db.update_job(job_id, "paused", processed, failed)
+                self.db.reset_processing_scan_items(job_id)
+                counts = self.db.scan_job_item_counts(job_id)
+                processed, failed = counts["completed"] + counts["error"], counts["error"]
+                self.db.update_job(job_id, "paused", processed, failed,
+                                   sum(counts.values()) or None)
             if project_id is not None:
                 self.db.set_project_scan_state(project_id, "paused", job_id=job_id or None,
                                                done=processed)
@@ -404,13 +436,80 @@ class ScanService:
             paths = [Path(row[0]) for row in con.execute("SELECT DISTINCT path FROM scan_error WHERE scan_job_id=? AND resolved=0", (job_id,))]
         return self.incremental_scan(paths)
 
+    def _resume_feature_job(self, row, batch,
+                            progress: Callable[[int, int, str], None] | None = None) -> int:
+        job_id = int(row["id"])
+        project_id = int(row["project_id"]) if row["project_id"] is not None else None
+        target_project_id = int(row["target_project_id"]) if row["target_project_id"] is not None else None
+        add_project_id = (target_project_id if batch is not None and batch["mode"] == "add" else None)
+        batch_id = int(batch["id"]) if batch is not None else None
+        self._current_job_id = job_id
+        self.controller.resume()
+        self.db.reset_processing_scan_items(job_id)
+        pending_rows = self.db.list_pending_scan_items(job_id)
+        pending = [(int(item["media_id"]), self._item_from_media_row(item), True) for item in pending_rows]
+        counts = self.db.scan_job_item_counts(job_id)
+        processed, failed = counts["completed"] + counts["error"], counts["error"]
+        total = sum(counts.values())
+        self.db.update_job(job_id, "running", processed, failed, total)
+        if project_id is not None:
+            self.db.set_project_scan_state(project_id, "scanning", job_id=job_id, done=processed, total=total,
+                                           current_path="继续未完成的特征任务")
+        elif add_project_id is not None:
+            self.db.set_project_scan_state(add_project_id, "scanning", job_id=job_id, done=processed, total=total,
+                                           current_path="继续追加项目文件")
+        try:
+            processed, failed = self._process_feature_items(job_id, pending, progress, project_id,
+                                                            target_project_id, add_project_id, batch_id)
+            self.db.update_job(job_id, "completed", processed, failed, total)
+            self.db.set_job_phase(job_id, "completed")
+            if project_id is not None:
+                self.db.finalize_project_inventory(project_id, job_id)
+                self.db.set_project_scan_state(project_id, "completed", job_id=job_id, done=total, total=total)
+            elif add_project_id is not None:
+                self.db.refresh_project_stats(add_project_id, job_id)
+                self.db.set_project_scan_state(add_project_id, "completed", job_id=job_id, done=total, total=total)
+            if batch_id is not None:
+                self.db.finish_incremental_batch(batch_id, "completed")
+            return job_id
+        except ScanSuspended:
+            self.db.reset_processing_scan_items(job_id)
+            counts = self.db.scan_job_item_counts(job_id)
+            processed, failed = counts["completed"] + counts["error"], counts["error"]
+            self.db.update_job(job_id, "paused", processed, failed, sum(counts.values()))
+            state_project = project_id or add_project_id
+            if state_project is not None:
+                self.db.set_project_scan_state(state_project, "paused", job_id=job_id, done=processed,
+                                               total=sum(counts.values()))
+            return job_id
+        except ScanCancelled:
+            self.db.update_job(job_id, "cancelled", processed, failed, total)
+            state_project = project_id or add_project_id
+            if state_project is not None:
+                self.db.set_project_scan_state(state_project, "cancelled", job_id=job_id, done=processed, total=total)
+            if batch_id is not None:
+                self.db.finish_incremental_batch(batch_id, "cancelled")
+            return job_id
+        except Exception as exc:
+            self.db.reset_processing_scan_items(job_id)
+            self.db.update_job(job_id, "failed", processed, failed, total)
+            state_project = project_id or add_project_id
+            if state_project is not None:
+                self.db.set_project_scan_state(state_project, "error", job_id=job_id, done=processed, total=total,
+                                               error=f"{type(exc).__name__}: {exc}")
+            if batch_id is not None:
+                self.db.finish_incremental_batch(batch_id, "failed")
+            raise
+
     def resume_job(self, job_id: int, progress: Callable[[int, int, str], None] | None = None) -> int:
         with self.db.connect() as con:
-            row = con.execute("SELECT roots_json,status,project_id,target_project_id,mode FROM scan_job WHERE id=?", (job_id,)).fetchone()
+            row = con.execute("SELECT * FROM scan_job WHERE id=?", (job_id,)).fetchone()
             batch = con.execute("SELECT id,mode FROM project_incremental_batch WHERE scan_job_id=?", (job_id,)).fetchone()
         if not row or row["status"] not in {"running", "paused"}:
             raise ValueError("任务不存在或不可恢复")
         roots = [Path(value) for value in json.loads(row["roots_json"])]
+        if row["phase"] == "features" and sum(self.db.scan_job_item_counts(job_id).values()) > 0:
+            return self._resume_feature_job(row, batch, progress)
         self.db.update_job(job_id, "cancelled")
         self.controller.resume()
         if batch:

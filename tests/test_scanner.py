@@ -193,6 +193,41 @@ def test_suspended_project_scan_is_persisted_and_resumable(
         assert con.execute("SELECT scan_status FROM media_item WHERE path=?", (str(target),)).fetchone()[0] == "featured"
 
 
+def test_feature_phase_resume_uses_same_job_and_only_pending_items(
+        database, config, source_image: Path, tmp_path: Path, monkeypatch) -> None:
+    project_dir = tmp_path / "真正续扫"; project_dir.mkdir()
+    completed_path = project_dir / "已经完成.png"; pending_path = project_dir / "尚未完成.png"
+    shutil.copyfile(source_image, completed_path); shutil.copyfile(source_image, pending_path)
+    scanner = ScanService(database, config)
+    scanner.scan([completed_path])
+    with database.connect() as con:
+        completed_row = con.execute("SELECT id,root_id FROM media_item WHERE path=?", (str(completed_path),)).fetchone()
+        completed_id, root_id = int(completed_row["id"]), int(completed_row["root_id"])
+    pending_id = database.upsert_media(root_id, inspect_file(pending_path))[0]
+    project_id = database.create_project("续扫项目", project_dir)
+    job_id = database.create_job("project_full", [project_dir], project_id)
+    database.link_project_media(project_id, completed_id, job_id)
+    database.link_project_media(project_id, pending_id, job_id)
+    database.add_scan_job_items(job_id, [(completed_id, completed_path), (pending_id, pending_path)])
+    database.set_scan_job_items_state(job_id, [completed_id], "completed")
+    database.set_job_phase(job_id, "features")
+    database.update_job(job_id, "paused", processed=1, failed=0, total=2)
+    database.set_project_scan_state(project_id, "paused", job_id=job_id, done=1, total=2)
+
+    monkeypatch.setattr(scanner, "inventory", lambda *_args, **_kwargs: (_ for _ in ()).throw(
+        AssertionError("feature resume must not enumerate the project again")))
+    extracted = []
+    original_extract = scanner._extract
+    monkeypatch.setattr(scanner, "_extract", lambda media_id, item, changed: (
+        extracted.append(media_id), original_extract(media_id, item, changed))[1])
+    assert scanner.resume_job(job_id) == job_id
+    assert extracted == [pending_id]
+    with database.connect() as con:
+        assert con.execute("SELECT status FROM scan_job WHERE id=?", (job_id,)).fetchone()[0] == "completed"
+        states = dict(con.execute("SELECT media_id,state FROM scan_job_item WHERE job_id=?", (job_id,)))
+    assert states == {completed_id: "completed", pending_id: "completed"}
+
+
 def test_scan_similarity_threshold_filters_non_exact_but_keeps_exact(database, config,
                                                                      source_image: Path, tmp_path: Path) -> None:
     scanner = ScanService(database, config); scanner.scan([source_image])
