@@ -96,6 +96,8 @@ def test_web_live_updates_use_sse_without_periodic_full_page_repaint() -> None:
               "assets" / "app.js").read_text(encoding="utf-8")
     stylesheet = (Path(__file__).resolve().parents[1] / "src" / "mediadedup" / "web" /
                   "assets" / "app.css").read_text(encoding="utf-8")
+    index = (Path(__file__).resolve().parents[1] / "src" / "mediadedup" / "web" /
+             "index.html").read_text(encoding="utf-8")
     assert "new EventSource('/api/v1/events')" in script
     assert "function morphNode" in script
     assert "updateContentSmoothly" in script
@@ -116,7 +118,11 @@ def test_web_live_updates_use_sse_without_periodic_full_page_repaint() -> None:
     assert "同时打开 A、B 所在文件夹" in script
     assert "previewing-row" in script
     assert ".duplicate-inspector .preview-media>img" in stylesheet
-    assert "object-fit:contain!important" in stylesheet
+    assert "object-fit:contain" in stylesheet
+    assert "function fitPreviewMedia" in script
+    assert "Math.min(availableWidth/sourceWidth,availableHeight/sourceHeight)" in script
+    assert "window.addEventListener('resize'" in script
+    assert "app.css?v=" in index and "app.js?v=" in index
     assert "window.pywebview.api.reveal_path" in script
     assert "/storage/windows-client-path" in script
     assert "打开${subject}所在文件夹" in script
