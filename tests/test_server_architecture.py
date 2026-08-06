@@ -24,8 +24,9 @@ def test_health_contract_and_project_api(tmp_path: Path) -> None:
     assert health.status_code == 200
     required = {"media_root_configured", "media_root_exists", "media_root_readable",
                 "database_writable", "free_disk_space", "current_task", "server_version",
-                "schema_version", "feature_version"}
+                "schema_version", "feature_version", "file_deletion_mode"}
     assert required <= health.json().keys()
+    assert health.json()["file_deletion_mode"] in {"permanent", "recycle_bin"}
     live = client.get("/api/v1/health/live")
     assert live.status_code == 200
     assert live.json()["status"] == "ok"

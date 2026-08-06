@@ -27,3 +27,12 @@ def test_enumeration_excludes_individual_files_and_folders(tmp_path: Path) -> No
     excluded_folder = tmp_path / "排除目录"; excluded_folder.mkdir()
     nested = excluded_folder / "里面.jpg"; nested.write_bytes(b"nested")
     assert list(enumerate_files([tmp_path], [excluded_file, excluded_folder])) == [keep]
+
+
+def test_enumeration_always_excludes_platform_trash_directories(tmp_path: Path) -> None:
+    keep = tmp_path / "保留.jpg"; keep.write_bytes(b"keep")
+    for name in (".Trash-1028", ".Trash", "$RECYCLE.BIN", "#recycle"):
+        directory = tmp_path / name
+        directory.mkdir()
+        (directory / "已删除.jpg").write_bytes(b"deleted")
+    assert list(enumerate_files([tmp_path])) == [keep]

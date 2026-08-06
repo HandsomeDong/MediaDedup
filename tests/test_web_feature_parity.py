@@ -84,6 +84,16 @@ def test_recycle_preview_counts_unique_files_before_confirmation(tmp_path: Path)
     assert left.status_code == 200 and left.json() == {"record_count": 2, "file_count": 1}
     assert right.status_code == 200 and right.json() == {"record_count": 2, "file_count": 2}
 
+    services.recycle_bin.permanent_delete = True
+    rejected = client.post("/api/v1/duplicates/recycle",
+                           json={"match_ids": match_ids, "side": "A"})
+    assert rejected.status_code == 409 and _left.exists()
+    confirmed = client.post("/api/v1/duplicates/recycle", json={
+        "match_ids": match_ids, "side": "A", "confirm_permanent": True,
+    })
+    assert confirmed.status_code == 200 and confirmed.json()["successful"] == [str(_left)]
+    assert not _left.exists()
+
 
 def test_web_quarantine_restore_errors_and_cache_actions(tmp_path: Path) -> None:
     services = create_services(data_root=tmp_path / "data", bootstrap_path=tmp_path / "bootstrap.toml")
@@ -167,6 +177,9 @@ def test_web_live_updates_use_sse_without_periodic_full_page_repaint() -> None:
     assert "批量已选 ${state.selectedMatches.size} 条" in script
     assert "/duplicates/recycle-preview" in script
     assert "当前没有批量勾选，将只处理正在预览记录中的文件" in script
+    assert "Linux 服务端将直接永久删除这些内容" in script
+    assert "confirm_permanent:deletionIsPermanent()" in script
+    assert "删除 A（${deletionModeLabel()}）" in script
     assert "openIncrementalPicker" in script
     assert "browseIncrementalPath" in script
     assert "openProjectActionPicker" in script

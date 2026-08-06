@@ -69,6 +69,23 @@ def test_recycle_bin_deletes_media_record_cascades_links_and_audits(database, tm
     assert tuple(audit) == ("recycle_bin", 1)
 
 
+def test_linux_policy_permanently_deletes_and_cleans_database(database, tmp_path: Path) -> None:
+    source = tmp_path / "Linux 永久删除.jpg"
+    source.write_bytes(b"content")
+    root_id = database.upsert_root(tmp_path, normalize_path(tmp_path), "volume")
+    media_id = _add_media(database, root_id, source, "linux-delete")
+
+    service = RecycleBinService(database, permanent_delete=True)
+    assert service.deletion_mode == "permanent"
+    service.recycle(source, media_id)
+
+    assert not source.exists()
+    with database.connect() as con:
+        assert con.execute("SELECT 1 FROM media_item WHERE id=?", (media_id,)).fetchone() is None
+        audit = con.execute("SELECT action,success FROM file_audit_log ORDER BY id DESC LIMIT 1").fetchone()
+    assert tuple(audit) == ("permanent_delete", 1)
+
+
 def test_recycle_bin_failure_keeps_database_available_and_audits(database, tmp_path: Path) -> None:
     source = tmp_path / "不能删除.jpg"; source.write_bytes(b"data")
     root_id = database.upsert_root(tmp_path, normalize_path(tmp_path), "volume")

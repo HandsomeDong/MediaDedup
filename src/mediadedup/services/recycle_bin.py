@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import shutil
+import sys
 from pathlib import Path
 from typing import Callable
 from dataclasses import dataclass
@@ -11,17 +13,42 @@ from mediadedup.platform import normalize_path
 
 
 class RecycleBinService:
-    """Move user media to the operating-system Recycle Bin without a delete fallback."""
+    """Delete media according to the server platform's explicit policy.
 
-    def __init__(self, database: Database, trash_function: Callable[[str], None] = send2trash) -> None:
+    Windows uses the operating-system Recycle Bin.  Linux permanently removes
+    the target because freedesktop trash directories on NAS bind mounts are not
+    managed by the Windows or Synology recycle-bin user interface.
+    """
+
+    def __init__(self, database: Database, trash_function: Callable[[str], None] | None = None,
+                 permanent_delete: bool | None = None) -> None:
         self.database = database
-        self._trash = trash_function
+        self._trash = trash_function or send2trash
+        self.permanent_delete = (sys.platform.startswith("linux") if permanent_delete is None
+                                 and trash_function is None else bool(permanent_delete))
+
+    @property
+    def deletion_mode(self) -> str:
+        return "permanent" if self.permanent_delete else "recycle_bin"
+
+    def _remove(self, source: Path) -> None:
+        if not self.permanent_delete:
+            self._trash(str(source))
+        elif source.is_dir() and not source.is_symlink():
+            shutil.rmtree(source)
+        else:
+            source.unlink()
+
+    def _audit_action(self, project: bool = False) -> str:
+        if self.permanent_delete:
+            return "project_permanent_delete" if project else "permanent_delete"
+        return "project_recycle" if project else "recycle_bin"
 
     def recycle(self, source: Path, media_id: int) -> None:
         source = Path(source)
         if not source.is_file():
             error = FileNotFoundError(f"文件不存在或当前磁盘离线：{source}")
-            self.database.record_audit("recycle_bin", source, None, False, str(error))
+            self.database.record_audit(self._audit_action(), source, None, False, str(error))
             raise error
         with self.database.connect() as con:
             media = con.execute("SELECT path FROM media_item WHERE id=?", (media_id,)).fetchone()
@@ -29,12 +56,12 @@ class RecycleBinService:
                 "SELECT project_id FROM scan_project_media WHERE media_id=?", (media_id,))]
         if not media or normalize_path(Path(media["path"])) != normalize_path(source):
             error = ValueError(f"媒体库记录与所选文件不一致，已取消操作：{source}")
-            self.database.record_audit("recycle_bin", source, None, False, str(error))
+            self.database.record_audit(self._audit_action(), source, None, False, str(error))
             raise error
         try:
-            self._trash(str(source))
+            self._remove(source)
         except Exception as exc:
-            self.database.record_audit("recycle_bin", source, None, False, str(exc))
+            self.database.record_audit(self._audit_action(), source, None, False, str(exc))
             raise
         try:
             with self.database.transaction() as con:
@@ -42,10 +69,12 @@ class RecycleBinService:
                     raise RuntimeError("媒体库记录不存在，无法完成清理")
             for project_id in project_ids:
                 self.database.refresh_project_stats(project_id)
-            self.database.record_audit("recycle_bin", source, None, True)
+            self.database.record_audit(self._audit_action(), source, None, True)
         except Exception as exc:
-            self.database.record_audit("recycle_bin_cleanup", source, None, False, str(exc))
-            raise RuntimeError(f"文件已进入回收站，但媒体库清理失败：{source}\n{exc}") from exc
+            action = "permanent_delete_cleanup" if self.permanent_delete else "recycle_bin_cleanup"
+            self.database.record_audit(action, source, None, False, str(exc))
+            result = "文件已永久删除" if self.permanent_delete else "文件已进入回收站"
+            raise RuntimeError(f"{result}，但媒体库清理失败：{source}\n{exc}") from exc
 
     def recycle_many(self, entries: list[tuple[Path, int]],
                      progress: Callable[[int, int, Path], None] | None = None) -> "BatchRecycleResult":
@@ -76,7 +105,7 @@ class RecycleBinService:
         resolved = [Path(source).resolve(strict=True) for source in sources]
         for source in resolved:
             if source == root:
-                raise ValueError("不能将项目根目录整体移入回收站；如需移除项目，请使用“删除项目记录”。")
+                raise ValueError("不能删除项目根目录；如需移除项目，请使用“删除项目记录”。")
             if not source.is_relative_to(root):
                 raise ValueError(f"所选内容不在当前项目目录中：{source}\n项目目录：{root}")
         # Selecting a folder already covers any selected descendants.
@@ -97,19 +126,23 @@ class RecycleBinService:
             affected = [media_id for media_id, media_path in media_rows
                         if media_path == target or media_path.is_relative_to(target)]
             try:
-                self._trash(str(target))
+                self._remove(target)
             except Exception as exc:
-                self.database.record_audit("project_recycle", target, None, False, str(exc))
-                raise RuntimeError(f"移入回收站失败：{target}\n{exc}") from exc
+                self.database.record_audit(self._audit_action(project=True), target, None, False, str(exc))
+                operation = "永久删除" if self.permanent_delete else "移入回收站"
+                raise RuntimeError(f"{operation}失败：{target}\n{exc}") from exc
             try:
                 self._delete_media_records(affected)
             except Exception as exc:
-                self.database.record_audit("project_recycle_cleanup", target, None, False, str(exc))
-                raise RuntimeError(f"文件已进入回收站，但媒体库清理失败：{target}\n{exc}") from exc
+                action = "project_permanent_delete_cleanup" if self.permanent_delete else "project_recycle_cleanup"
+                self.database.record_audit(action, target, None, False, str(exc))
+                result = "内容已永久删除" if self.permanent_delete else "内容已进入回收站"
+                raise RuntimeError(f"{result}，但媒体库清理失败：{target}\n{exc}") from exc
             deleted_media += len(affected)
-            self.database.record_audit("project_recycle", target, None, True)
+            self.database.record_audit(self._audit_action(project=True), target, None, True)
             if progress:
-                progress(index, len(targets), f"已移入回收站：{target.name}")
+                operation = "已永久删除" if self.permanent_delete else "已移入回收站"
+                progress(index, len(targets), f"{operation}：{target.name}")
         self.database.refresh_project_stats(project_id)
         return ProjectRecycleResult(len(targets), deleted_media)
 

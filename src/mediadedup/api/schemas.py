@@ -22,6 +22,7 @@ class DataRootRequest(BaseModel):
 
 class PathsRequest(BaseModel):
     paths: list[str] = Field(min_length=1)
+    confirm_permanent: bool = False
 
 
 class IdsRequest(BaseModel):
@@ -36,6 +37,11 @@ class ExclusionsRequest(BaseModel):
 class MatchActionRequest(BaseModel):
     match_ids: list[int] = Field(min_length=1)
     side: str | None = Field(default=None, pattern="^[ABab]$")
+    confirm_permanent: bool = False
+
+
+class PermanentDeleteConfirmation(BaseModel):
+    confirm_permanent: bool = False
 
 
 class SingleMatchSideRequest(BaseModel):

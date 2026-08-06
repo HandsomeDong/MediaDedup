@@ -15,6 +15,12 @@ ANIMATED_EXTENSIONS = {".gif", ".apng"}
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov", ".wmv", ".webm", ".m4v", ".ts", ".mts", ".flv"}
 
 
+def _is_system_trash_directory(name: str) -> bool:
+    folded = name.casefold()
+    return (folded in {".trash", "$recycle.bin", "#recycle"}
+            or (folded.startswith(".trash-") and folded[7:].isdigit()))
+
+
 def _inside(path: Path, directory: Path) -> bool:
     try:
         return os.path.commonpath((normalize_path(path), normalize_path(directory))) == normalize_path(directory)
@@ -52,7 +58,8 @@ def enumerate_files(inputs: Iterable[Path], excluded: Iterable[Path] = (), follo
                 dirs.clear()
                 continue
             dirs[:] = [name for name in dirs
-                       if not any(_inside(current / name, excluded_path) for excluded_path in excluded_paths)]
+                       if not _is_system_trash_directory(name)
+                       and not any(_inside(current / name, excluded_path) for excluded_path in excluded_paths)]
             for filename in files:
                 path = current / filename
                 if not any(_inside(path, excluded_path) for excluded_path in excluded_paths):

@@ -13,6 +13,7 @@ from fastapi.staticfiles import StaticFiles
 
 from mediadedup.api.schemas import (ConfirmationRequest, DataRootRequest, ExclusionsRequest,
                                     IdsRequest, MatchActionRequest, PathsRequest, ProjectCreate,
+                                    PermanentDeleteConfirmation,
                                     ProjectRelocate, ProjectRename, SettingsUpdate,
                                     SingleMatchSideRequest)
 from mediadedup.application import ApplicationServices
@@ -78,6 +79,7 @@ def create_api_app(services: ApplicationServices | None = None, *, data_root: Pa
             "server_version": SERVER_VERSION,
             "schema_version": int(schema_row[0] or SCHEMA_VERSION),
             "feature_version": feature_version_text(),
+            "file_deletion_mode": services.recycle_bin.deletion_mode,
             "storage_roots": projects,
         }
 
@@ -141,6 +143,8 @@ def create_api_app(services: ApplicationServices | None = None, *, data_root: Pa
 
     @app.post("/api/v1/projects/{project_id}/recycle-paths")
     def recycle_project_paths(project_id: int, body: PathsRequest) -> dict[str, int]:
+        if services.recycle_bin.permanent_delete and not body.confirm_permanent:
+            raise HTTPException(409, "Linux 服务端将永久删除文件；必须明确确认永久删除")
         try:
             return services.projects.recycle_paths(project_id, body.paths)
         except BaseException as exc:
@@ -270,6 +274,8 @@ def create_api_app(services: ApplicationServices | None = None, *, data_root: Pa
     def recycle_duplicate_side(body: MatchActionRequest) -> dict[str, Any]:
         if body.side is None:
             raise HTTPException(422, "必须指定文件侧 A 或 B")
+        if services.recycle_bin.permanent_delete and not body.confirm_permanent:
+            raise HTTPException(409, "Linux 服务端将永久删除文件；必须明确确认永久删除")
         return services.results.recycle_side(body.match_ids, body.side)
 
     @app.post("/api/v1/duplicates/recycle-preview")
@@ -324,7 +330,10 @@ def create_api_app(services: ApplicationServices | None = None, *, data_root: Pa
         return services.incremental_matches(batch_id)
 
     @app.post("/api/v1/incremental/batches/{batch_id}/matches/{match_id}/recycle-source")
-    def recycle_incremental_source(batch_id: int, match_id: int) -> dict[str, bool]:
+    def recycle_incremental_source(batch_id: int, match_id: int,
+                                   body: PermanentDeleteConfirmation) -> dict[str, bool]:
+        if services.recycle_bin.permanent_delete and not body.confirm_permanent:
+            raise HTTPException(409, "Linux 服务端将永久删除文件；必须明确确认永久删除")
         try:
             services.recycle_incremental_source(batch_id, match_id)
             return {"recycled": True}
