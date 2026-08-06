@@ -264,6 +264,12 @@ def create_api_app(services: ApplicationServices | None = None, *, data_root: Pa
             raise HTTPException(422, "必须指定文件侧 A 或 B")
         return services.results.recycle_side(body.match_ids, body.side)
 
+    @app.post("/api/v1/duplicates/recycle-preview")
+    def preview_recycle_duplicate_side(body: MatchActionRequest) -> dict[str, int]:
+        if body.side is None:
+            raise HTTPException(422, "必须指定文件侧 A 或 B")
+        return services.results.recycle_preview(body.match_ids, body.side)
+
     @app.post("/api/v1/duplicates/quarantine")
     def quarantine_duplicate(body: SingleMatchSideRequest) -> dict[str, int]:
         try:

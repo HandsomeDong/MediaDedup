@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import ntpath
 import os
 import subprocess
 import tempfile
@@ -97,6 +98,33 @@ def resolve_windows_client_path(server_url: str, server_path: str,
     return client_path
 
 
+def open_in_windows_explorer(client_path: str) -> tuple[str, bool]:
+    """Reveal an existing file, or open its nearest existing parent directory.
+
+    Explorer's ``/select`` parser needs the path quoted after the comma when a
+    filename contains spaces or parentheses.  A stale media record may point
+    at a file that has since moved; in that case opening the existing parent is
+    more useful than letting Explorer silently fall back to an unrelated view.
+    """
+    client_path = str(PureWindowsPath(client_path))
+    if '"' in client_path:
+        raise ValueError("Windows 路径包含不支持的引号字符")
+    if os.path.isfile(client_path):
+        subprocess.Popen(f'explorer.exe /select,"{client_path}"', close_fds=True)
+        return client_path, True
+
+    directory = client_path if os.path.isdir(client_path) else ntpath.dirname(client_path)
+    while directory and not os.path.isdir(directory):
+        parent = ntpath.dirname(directory.rstrip("\\/"))
+        if not parent or parent == directory:
+            break
+        directory = parent
+    if not directory or not os.path.isdir(directory):
+        raise FileNotFoundError(f"映射后的文件及其父目录当前均不可访问：{client_path}")
+    subprocess.Popen(["explorer.exe", directory], close_fds=True)
+    return directory, False
+
+
 class WindowsClientBridge:
     """Narrow WebView bridge: resolve server paths through the trusted backend."""
 
@@ -106,8 +134,9 @@ class WindowsClientBridge:
     def reveal_path(self, server_path: str) -> dict[str, object]:
         try:
             client_path = resolve_windows_client_path(self.server_url, server_path)
-            subprocess.Popen(["explorer.exe", f"/select,{client_path}"], close_fds=True)
-            return {"ok": True, "path": client_path}
+            opened_path, selected = open_in_windows_explorer(client_path)
+            return {"ok": True, "path": client_path, "opened_path": opened_path,
+                    "selected": selected}
         except BaseException as exc:
             return {"ok": False, "error": str(exc)}
 

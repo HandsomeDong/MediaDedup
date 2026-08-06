@@ -68,6 +68,23 @@ def test_web_duplicate_preview_grouping_ignore_and_cleanup(tmp_path: Path) -> No
     assert left.exists() and right.exists()
 
 
+def test_recycle_preview_counts_unique_files_before_confirmation(tmp_path: Path) -> None:
+    services = create_services(data_root=tmp_path / "data", bootstrap_path=tmp_path / "bootstrap.toml")
+    left_id, _left = _media(services, tmp_path / "media", "A/left.jpg", (20, 30, 40))
+    right_one_id, _right_one = _media(services, tmp_path / "media", "B/right one.jpg", (21, 31, 41))
+    right_two_id, _right_two = _media(services, tmp_path / "media", "B/right two.jpg", (22, 32, 42))
+    match_ids = [
+        services.database.save_match(MatchResult(left_id, right_one_id, "same_source", .95, "resize", "one")),
+        services.database.save_match(MatchResult(left_id, right_two_id, "same_source", .94, "resize", "two")),
+    ]
+    client = TestClient(create_api_app(services))
+
+    left = client.post("/api/v1/duplicates/recycle-preview", json={"match_ids": match_ids, "side": "A"})
+    right = client.post("/api/v1/duplicates/recycle-preview", json={"match_ids": match_ids, "side": "B"})
+    assert left.status_code == 200 and left.json() == {"record_count": 2, "file_count": 1}
+    assert right.status_code == 200 and right.json() == {"record_count": 2, "file_count": 2}
+
+
 def test_web_quarantine_restore_errors_and_cache_actions(tmp_path: Path) -> None:
     services = create_services(data_root=tmp_path / "data", bootstrap_path=tmp_path / "bootstrap.toml")
     left_id, left = _media(services, tmp_path / "media", "left.jpg", (1, 2, 3))
@@ -124,6 +141,7 @@ def test_web_live_updates_use_sse_without_periodic_full_page_repaint() -> None:
     assert "window.addEventListener('resize'" in script
     assert "app.css?v=" in index and "app.js?v=" in index
     assert "window.pywebview.api.reveal_path" in script
+    assert "文件已移动或不存在，已打开最近仍可访问的父文件夹" in script
     assert "/storage/windows-client-path" in script
     assert "打开${subject}所在文件夹" in script
     assert "function windowsFolderFileUrl" in script
@@ -141,6 +159,11 @@ def test_web_live_updates_use_sse_without_periodic_full_page_repaint() -> None:
     assert "function syncGroupCheckbox" in script
     assert "input.indeterminate=false" in script
     assert "group.querySelectorAll('.group-items .duplicate-check')" in script
+    show_match_body = script.split("async function showMatch", 1)[1].split("function setPreviewClear", 1)[0]
+    assert "selectedMatches" not in show_match_body
+    assert "批量已选 ${state.selectedMatches.size} 条" in script
+    assert "/duplicates/recycle-preview" in script
+    assert "当前没有批量勾选，将只处理正在预览记录中的文件" in script
     assert "openIncrementalPicker" in script
     assert "browseIncrementalPath" in script
     assert "openProjectActionPicker" in script

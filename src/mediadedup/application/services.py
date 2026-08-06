@@ -169,6 +169,10 @@ class ResultApplicationService:
         return {"successful": [str(path) for path in result.successful],
                 "failures": [{"path": str(path), "error": error} for path, error in result.failures]}
 
+    def recycle_preview(self, match_ids: list[int], side: str) -> dict[str, int]:
+        record_count, media_ids = self.db.get_match_media_targets(match_ids, side)
+        return {"record_count": record_count, "file_count": len(media_ids)}
+
     def quarantine_side(self, match_id: int, side: str) -> int:
         detail = self.db.get_match(match_id)
         if not detail:

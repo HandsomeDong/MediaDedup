@@ -595,6 +595,30 @@ class Database:
                 FROM duplicate_match d JOIN media_item l ON l.id=d.left_media_id JOIN media_item r ON r.id=d.right_media_id
                 WHERE d.id=?""", (match_id,)).fetchone()
 
+    def get_match_media_targets(self, match_ids: list[int], side: str) -> tuple[int, set[int]]:
+        """Return matched record count and unique media IDs for one side.
+
+        The UI uses this read-only summary before asking for confirmation.  Chunking
+        keeps the query below SQLite's host-parameter limit for large selections.
+        """
+        unique_ids = list(dict.fromkeys(int(match_id) for match_id in match_ids))
+        if not unique_ids:
+            return 0, set()
+        column = "left_media_id" if side.upper() == "A" else "right_media_id"
+        record_count = 0
+        media_ids: set[int] = set()
+        with self.connect() as con:
+            for start in range(0, len(unique_ids), 500):
+                chunk = unique_ids[start:start + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = con.execute(
+                    f"SELECT {column} AS media_id FROM duplicate_match WHERE id IN ({placeholders})",
+                    chunk,
+                ).fetchall()
+                record_count += len(rows)
+                media_ids.update(int(row["media_id"]) for row in rows)
+        return record_count, media_ids
+
     def delete_match(self, match_id: int) -> bool:
         """Delete one duplicate decision record without touching either media file."""
         with self.transaction() as con:
