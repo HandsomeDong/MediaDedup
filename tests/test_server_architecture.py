@@ -39,7 +39,11 @@ def test_health_contract_and_project_api(tmp_path: Path) -> None:
 def test_web_shell_and_settings_api(tmp_path: Path) -> None:
     services = create_services(data_root=tmp_path / "data", bootstrap_path=tmp_path / "bootstrap.toml")
     client = TestClient(create_api_app(services))
-    assert "MediaDedup" in client.get("/").text
+    shell = client.get("/")
+    assert "MediaDedup" in shell.text
+    assert "no-store" in shell.headers["cache-control"]
+    asset = client.get("/assets/app.js")
+    assert asset.status_code == 200 and "no-store" in asset.headers["cache-control"]
     response = client.put("/api/v1/settings", json={"display_similarity_threshold": 0.91,
                                                      "compare_same_directory_files": True,
                                                      "blur_previews": False})

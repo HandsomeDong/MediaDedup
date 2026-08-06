@@ -4,7 +4,8 @@ import pytest
 
 import mediadedup.windows_client as windows_client
 from mediadedup.windows_client import (ClientConfig, WindowsClientBridge,
-                                       normalize_server_url, open_in_windows_explorer)
+                                       normalize_server_url, open_client,
+                                       open_in_windows_explorer)
 
 
 def test_client_config_only_persists_backend_and_window_preferences(tmp_path: Path) -> None:
@@ -53,3 +54,22 @@ def test_windows_explorer_opens_existing_parent_when_media_was_moved(monkeypatch
     assert selected is False
     assert opened_path == parent
     assert launched == [["explorer.exe", parent]]
+
+
+def test_embedded_client_uses_fresh_private_webview_session(monkeypatch) -> None:
+    calls: dict[str, object] = {}
+
+    class FakeWebview:
+        @staticmethod
+        def create_window(_title, url, **kwargs):
+            calls["url"] = url
+            calls["window"] = kwargs
+
+        @staticmethod
+        def start(**kwargs):
+            calls["start"] = kwargs
+
+    monkeypatch.setitem(__import__("sys").modules, "webview", FakeWebview)
+    assert open_client(ClientConfig("http://nas.local:8765")) == "webview2"
+    assert str(calls["url"]).startswith("http://nas.local:8765/?client_session=")
+    assert calls["start"] == {"gui": "edgechromium", "private_mode": True}

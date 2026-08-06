@@ -36,6 +36,14 @@ def create_api_app(services: ApplicationServices | None = None, *, data_root: Pa
                   description="本地媒体查重服务；不会上传媒体内容。")
     app.state.services = services
 
+    @app.middleware("http")
+    async def prevent_stale_web_client_assets(request: Request, call_next):
+        response = await call_next(request)
+        if request.url.path == "/" or request.url.path.startswith("/assets/"):
+            response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+            response.headers["Pragma"] = "no-cache"
+        return response
+
     @app.get("/api/v1/health/live")
     def liveness() -> dict[str, Any]:
         """Cheap container liveness check that never probes NAS/media roots."""

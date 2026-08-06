@@ -9,6 +9,7 @@ import tempfile
 import tomllib
 import urllib.error
 import urllib.request
+import uuid
 import webbrowser
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
@@ -192,10 +193,14 @@ def open_client(config: ClientConfig) -> str:
     if config.use_embedded_webview:
         try:
             import webview  # type: ignore
-            webview.create_window("MediaDedup", url, width=config.width, height=config.height,
+            # WebView2 keeps a persistent HTTP cache independently from the user's
+            # normal browser.  Use a unique document URL and an ephemeral profile so
+            # an updated server cannot accidentally execute an older app.js bundle.
+            client_url = f"{url}/?client_session={uuid.uuid4().hex}"
+            webview.create_window("MediaDedup", client_url, width=config.width, height=config.height,
                                   min_size=(960, 640), background_color="#08101c",
                                   js_api=WindowsClientBridge(url))
-            webview.start(gui="edgechromium", private_mode=False)
+            webview.start(gui="edgechromium", private_mode=True)
             return "webview2"
         except (ImportError, RuntimeError):
             pass

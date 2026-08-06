@@ -143,6 +143,9 @@ def test_web_live_updates_use_sse_without_periodic_full_page_repaint() -> None:
     assert "window.pywebview.api.reveal_path" in script
     assert "文件已移动或不存在，已打开最近仍可访问的父文件夹" in script
     assert "/storage/windows-client-path" in script
+    assert "const clientPath=await mappedWindowsPath(item.path)" in script
+    assert "已复制文件 ${side} 的 Windows 访问路径" in script
+    assert "writeClipboard(item.path)" not in script
     assert "打开${subject}所在文件夹" in script
     assert "function windowsFolderFileUrl" in script
     assert "file:///${drive}" in script
