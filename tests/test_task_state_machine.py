@@ -123,3 +123,11 @@ def test_finished_worker_reference_is_cleared_and_cannot_be_controlled(database,
     assert tasks._thread is None
     with pytest.raises(RuntimeError, match="没有运行中的任务"):
         tasks.pause()
+
+
+def test_new_project_workflow_rejects_existing_paused_job(database, config, tmp_path: Path) -> None:
+    project_id, job_id = _project_job(database, tmp_path / "冲突任务", status="paused")
+    tasks = _tasks(database, config)
+
+    with pytest.raises(RuntimeError, match=rf"任务 #{job_id}.*恢复或取消"):
+        tasks.start_project_scan(project_id)

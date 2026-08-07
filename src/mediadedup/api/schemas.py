@@ -29,6 +29,15 @@ class IdsRequest(BaseModel):
     ids: list[int] = Field(min_length=1)
 
 
+class DuplicateScopeRequest(BaseModel):
+    scope_type: str = Field(pattern="^(project|batch)$")
+    scope_id: int = Field(gt=0)
+
+
+class FolderGroupSelectionRequest(DuplicateScopeRequest):
+    group_keys: list[str] = Field(min_length=1)
+
+
 class ExclusionsRequest(BaseModel):
     paths: list[str] = Field(min_length=1)
     path_type: str = Field(pattern="^(file|folder)$")

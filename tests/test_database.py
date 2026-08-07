@@ -14,7 +14,7 @@ def test_migration_creates_required_tables_and_wal(database) -> None:
                 "ignore_pair", "scan_error", "root_directory", "app_setting", "scan_project", "scan_project_media",
                 "media_quality", "quarantine_item", "file_audit_log", "project_incremental_batch",
                 "project_incremental_item", "project_incremental_match", "project_scan_exclusion",
-                "scan_job_item"}
+                "scan_job_item", "project_duplicate_match"}
     with database.connect() as con:
         tables = {row[0] for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert required <= tables
@@ -82,7 +82,8 @@ def test_project_job_resume_keeps_project_id(database, config, tmp_path: Path, m
     monkeypatch.setattr(scanner, "scan", lambda roots, mode, progress, saved_project_id, **kwargs: captured.update(
         roots=roots, mode=mode, project_id=saved_project_id, **kwargs) or 99)
     assert scanner.resume_job(job) == 99
-    assert captured["project_id"] == project_id and captured["mode"] == "resume"
+    assert captured["project_id"] == project_id and captured["mode"] == "project_full"
+    assert captured["existing_job_id"] == job
 
 
 def test_interrupted_project_runtime_state_becomes_paused(database, tmp_path: Path) -> None:

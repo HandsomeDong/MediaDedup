@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path, PureWindowsPath
 
 from fastapi.testclient import TestClient
@@ -78,7 +79,12 @@ def test_media_root_settings_and_safe_server_directory_browser(tmp_path: Path) -
     assert mapped.status_code == 200
     assert mapped.json()["path"] == str(PureWindowsPath("Z:\\") / media_file.name)
     unmapped = client.post("/api/v1/storage/windows-client-path", json={"path": str(outside)})
-    assert unmapped.json()["available"] is False
+    if os.name == "nt":
+        assert unmapped.json()["available"] is True
+        assert unmapped.json()["path"] == str(PureWindowsPath(outside))
+        assert unmapped.json()["used_original_path"] is True
+    else:
+        assert unmapped.json()["available"] is False
     roots = client.get("/api/v1/storage/media-roots").json()
     assert roots == [{"name": allowed.name, "path": str(allowed), "exists": True, "readable": True}]
     incremental_roots = client.get("/api/v1/storage/incremental-roots").json()

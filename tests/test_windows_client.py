@@ -5,7 +5,8 @@ import pytest
 import mediadedup.windows_client as windows_client
 from mediadedup.windows_client import (ClientConfig, WindowsClientBridge,
                                        normalize_server_url, open_client,
-                                       open_in_windows_explorer)
+                                       open_in_windows_explorer,
+                                       resolve_windows_client_path)
 
 
 def test_client_config_only_persists_backend_and_window_preferences(tmp_path: Path) -> None:
@@ -16,6 +17,26 @@ def test_client_config_only_persists_backend_and_window_preferences(tmp_path: Pa
     assert loaded == config
     text = path.read_text(encoding="utf-8")
     assert "database" not in text and "media" not in text
+
+
+def test_client_config_path_is_portable_for_source_and_packaged_client(
+        tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("MEDIADEDUP_CLIENT_CONFIG", raising=False)
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    monkeypatch.chdir(source_dir)
+    assert windows_client.client_config_path() == source_dir / "client.toml"
+
+    executable = tmp_path / "portable" / "MediaDedupClient.exe"
+    monkeypatch.setattr(windows_client.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(windows_client.sys, "executable", str(executable))
+    assert windows_client.client_config_path() == executable.parent / "client.toml"
+
+
+def test_client_config_environment_override_has_priority(tmp_path: Path, monkeypatch) -> None:
+    custom = tmp_path / "自定义" / "connection.toml"
+    monkeypatch.setenv("MEDIADEDUP_CLIENT_CONFIG", str(custom))
+    assert windows_client.client_config_path() == custom.resolve()
 
 
 def test_server_url_normalization() -> None:
@@ -38,6 +59,32 @@ def test_windows_bridge_resolves_mapping_before_opening_explorer(monkeypatch) ->
     assert launched == [
         'explorer.exe /select,"\\\\192.168.1.20\\Media\\照片\\a file (25).jpg"'
     ]
+
+
+def test_windows_client_falls_back_to_original_absolute_path_for_older_server(monkeypatch) -> None:
+    class Response:
+        status = 200
+        def __enter__(self): return self
+        def __exit__(self, *_args): return None
+        @staticmethod
+        def read(): return b'{"available": false, "path": null}'
+
+    monkeypatch.setattr(windows_client.urllib.request, "urlopen", lambda *_args, **_kwargs: Response())
+    original = r"C:\Users\测试 用户\图片 (1).jpg"
+    assert resolve_windows_client_path("http://127.0.0.1:8765", original) == original
+
+
+def test_windows_client_still_requires_mapping_for_linux_server_path(monkeypatch) -> None:
+    class Response:
+        status = 200
+        def __enter__(self): return self
+        def __exit__(self, *_args): return None
+        @staticmethod
+        def read(): return b'{"available": false, "path": null}'
+
+    monkeypatch.setattr(windows_client.urllib.request, "urlopen", lambda *_args, **_kwargs: Response())
+    with pytest.raises(ValueError, match="Windows 访问路径"):
+        resolve_windows_client_path("http://127.0.0.1:8765", "/media/图片.jpg")
 
 
 def test_windows_explorer_opens_existing_parent_when_media_was_moved(monkeypatch) -> None:
@@ -72,4 +119,21 @@ def test_embedded_client_uses_fresh_private_webview_session(monkeypatch) -> None
     monkeypatch.setitem(__import__("sys").modules, "webview", FakeWebview)
     assert open_client(ClientConfig("http://nas.local:8765")) == "webview2"
     assert str(calls["url"]).startswith("http://nas.local:8765/?client_session=")
-    assert calls["start"] == {"gui": "edgechromium", "private_mode": True}
+    assert calls["start"]["gui"] == "edgechromium"
+    assert calls["start"]["private_mode"] is True
+    assert Path(str(calls["start"]["storage_path"])).name.startswith("mediadedup-webview-")
+    assert Path(str(calls["start"]["icon"])).name == "app-icon.ico"
+
+
+def test_client_config_remembers_recent_servers_without_duplicates(tmp_path: Path) -> None:
+    path = tmp_path / "client.toml"
+    config = ClientConfig()
+    for index in range(12):
+        config.remember_server(f"http://192.168.1.{index + 1}:8765")
+    config.remember_server("http://192.168.1.12:8765")
+    config.save(path)
+
+    loaded = ClientConfig.load(path)
+    assert loaded.server_url == "http://192.168.1.12:8765"
+    assert len(loaded.recent_servers) == 10
+    assert loaded.recent_servers[0] == loaded.server_url

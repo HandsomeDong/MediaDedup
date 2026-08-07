@@ -35,10 +35,32 @@ Web 浏览器                 Windows 轻量客户端
 
 - 后端是唯一读写数据库、特征、缩略图、隔离区和媒体文件的进程。
 - Web 与 API 使用同一个地址，Web 页面不需要单独配置后端地址。
-- Windows 客户端只保存后端 IP、端口和窗口设置，不保存媒体数据库。
+- Windows 客户端只保存后端 IP、端口和窗口设置，不保存媒体数据库；绿色版配置保存在客户端程序同级目录。
 - Windows GUI 使用 WebView2 展示同一套 Web 界面；未安装 `pywebview` 时回退到系统浏览器。
 - 页面通过 SSE 接收任务事件，只更新变化区域；低频刷新仅用于服务重启或其他客户端产生的变化。
 - 服务端必须保持单实例、单 Uvicorn worker，不能让多个服务进程同时操作同一数据目录。
+
+### 前端版本与缓存
+
+Web 页面和 Windows GUI 中看到的界面都由当前连接的 MediaDedup 后端提供。因此，只更新 Windows 客户端 EXE、但没有更新并重启远程后端，不会得到新版页面。
+
+- 服务端会根据 `app.js`、`app.css` 和应用图标的实际内容生成资源指纹；界面资源变化后 URL 自动变化。
+- HTML、JavaScript、CSS 和图标响应均禁止缓存，避免 WebView2 或浏览器继续使用旧文件。
+- Windows GUI 每次启动使用新的临时 WebView2 数据目录，关闭窗口后自动清理，不复用上一次运行的页面缓存。
+- Windows GUI 设置页会显示当前连接的服务器地址和服务端版本，可测试并切换服务器。
+
+更新后端代码后应先重启后端，再完全关闭并重新打开 Windows GUI：
+
+```powershell
+# 源码部署
+run_server.bat
+run_client.bat
+
+# Docker 部署
+docker compose up -d --build
+```
+
+如果 GUI 与普通浏览器显示仍不一致，请先核对两者访问的是同一 IP 和端口。源码客户端需要重新运行 `run_client.bat`；已打包客户端若客户端桥接代码也有更新，需要重新执行打包脚本并替换旧 EXE。
 
 ## 数据目录与媒体目录
 
@@ -93,6 +115,8 @@ D:\MediaDedupData        → /var/lib/mediadedup
 
 如果后端本身运行在 Windows，并且数据库历史路径使用 UNC、当前设置使用映射盘，程序会尝试识别 Windows 映射盘对应的共享根目录。
 
+如果没有配置映射，但服务端保存的原路径本身已经是 Windows 绝对路径（例如 `C:\Media\a.jpg`、`Z:\Media\a.jpg` 或 UNC 路径），Windows GUI 会直接使用原路径。只有 Docker/Linux 路径（例如 `/media/a.jpg`）无法被 Windows 直接访问时，才必须配置路径映射。
+
 ## 核心工作流
 
 ### 1. 扫描项目
@@ -101,6 +125,8 @@ D:\MediaDedupData        → /var/lib/mediadedup
 2. 新建项目并通过服务端目录浏览器选择项目目录。
 3. 启动全量扫描。
 4. 页面显示项目、任务状态、当前阶段、当前文件、精确进度和预计剩余时间。
+
+扫描运行期间，“进度与预估时间”显示当前任务的处理数量和总数；任务结束后改为显示项目当前有效入库文件总数，不会继续显示最近一次小批量追加任务的 `4 / 4` 等局部进度。
 
 项目支持：
 
@@ -113,14 +139,24 @@ D:\MediaDedupData        → /var/lib/mediadedup
 
 项目追加操作会验证所选真实路径必须位于项目根目录内；项目外路径、符号链接逃逸、离线项目或不存在路径不会写入数据库。
 
+“给项目新增文件/文件夹”的当前处理规则：
+
+- 新文件或发生变化的文件会提取特征、执行项目内查重、保存结果并刷新项目统计；
+- 已经属于项目且路径、大小、纳秒修改时间等均未变化的文件会直接复用已有信息和特征，不重复解码；
+- 文件以前被其它任务分析过、但尚未属于当前项目时，会建立项目关联，并进行一次项目范围的查重，确保结果正确归入该项目；
+- 选择整个文件夹属于纯追加扫描，不会把项目中未选择的其它既有文件标记为不可用；
+- 追加结果和取消排除后的扫描结果只归入“项目结果”，不会显示为一次性增量查重任务。
+
+数据库内部使用统一的 `media_item` 媒体记录表保存所有扫描过的路径、元数据、签名和特征，再通过项目关联表区分其所属项目。README 中提到的“全局媒体库”仅指这一内部复用层，不是额外的磁盘目录或需要用户管理的项目，也不会复制原媒体文件。
+
 ### 2. 增量查重
 
-先在设置页配置“增量查重根目录”，把待检查文件放入该目录，再在增量页面浏览选择一个或多个文件、文件夹。
+先在设置页配置“增量查重根目录”，把待检查的外部文件放入该目录，再在增量页面浏览选择一个或多个文件、文件夹。
 
-支持两种模式：
-
-- `只与该项目查重`：只从目标项目召回候选，结果保存在独立增量批次中。
-- `项目增量入库`：登记用户已经手动移动到项目目录的内容，不由软件复制或移动文件。
+- 增量页面只执行“相对指定项目查重”：候选仅来自目标项目，结果保存在独立的一次性增量批次中；外部文件不会因此加入项目。
+- 项目增量入库不属于一次性增量查重。用户先手动把文件放入项目目录，再到“扫描项目”页面使用“给项目新增文件/文件夹”。
+- “给项目新增文件/文件夹”在浏览选择后会再次显示数量和路径摘要；只有确认立即扫描后才创建任务、提取或复用特征、执行项目内查重并入库。取消确认不会修改数据库。
+- 取消项目排除项同样采用“确认并立即扫描”的工作流；拒绝确认时保留原排除规则，确认后只扫描真正重新纳入范围的内容。
 
 输入列表可以移除选中项或一键清空。新增或变化文件才提取特征；未变化文件复用现有数据。
 
@@ -136,6 +172,12 @@ D:\MediaDedupData        → /var/lib/mediadedup
 - Windows 客户端定位含空格、括号或中文的路径时会安全引用参数；原文件已移动时自动打开最近仍可访问的父文件夹。
 - 支持批量删除选中记录对应的文件 A 或文件 B 并级联清库；Windows 进入回收站，Linux 永久删除。
 - 支持标记不是重复并忽略、清除选中判定或清空全部判定；清理判定不会删除媒体文件。
+- 结果分为“项目结果”和“一次性增量查重任务”。项目结果汇总同一项目历次全量扫描、项目新增和取消排除扫描；一次性增量结果按批次隔离。
+- 每个范围显示准确总数。原始条目和文件夹聚合均使用稳定游标分页：首次最多加载 1000 条，接近底部时继续加载后续批次，不是只展示前 1000 条。
+- 分页使用同一浏览快照，避免扫描期间列表跳动；任务结束后若当前范围总数变化，页面会重建分页并显示最新结果。列表采用浏览器内容虚拟化，已勾选记录不会因滚动离开屏幕而丢失。
+- 文件夹聚合由服务端完成；展开一个聚合组后，组内条目也会独立分页。加载失败不会清空已经加载的结果，并提供重试按钮。
+- 新数据库只显示具有项目或一次性增量批次归属的结果。迁移不会猜测或回填旧的无归属判定；升级前遗留数据可按需清理。
+- 迁移 011 会清理由旧版本误写到“追加入库/取消排除批次”的增量结果关联，保留正确的项目结果、媒体记录和特征，不删除原媒体文件。
 
 ### 4. 隔离区与扫描错误
 
@@ -271,11 +313,16 @@ run_client.bat
 python -m mediadedup.windows_client --server http://127.0.0.1:8765
 ```
 
-Windows 客户端配置保存在：
+Windows 客户端采用绿色便携配置：
 
 ```text
-%LOCALAPPDATA%\MediaDedup Client\client.toml
+源码运行：MediaDedup\client.toml（与 run_client.bat 同级）
+打包运行：MediaDedupClient.exe 同目录\client.toml
 ```
+
+客户端不会再向 `%LOCALAPPDATA%` 写入连接设置。旧版本位于 `%LOCALAPPDATA%\MediaDedup Client\client.toml` 的配置不会再被读取，可以安全删除。`client.toml` 只包含当前/最近服务器、窗口尺寸和 WebView 选项，不包含媒体库、数据库或缩略图。
+
+如需显式指定其他便携位置，可以在启动前设置 `MEDIADEDUP_CLIENT_CONFIG`；该显式路径的优先级最高。
 
 ### Linux、群晖 SSH 与 macOS
 
@@ -424,9 +471,17 @@ GET  /api/v1/health/live        进程存活检查
 GET  /api/v1/health             综合健康检查
 GET  /api/v1/dashboard          仪表盘统计
 GET  /api/v1/projects           项目与实时扫描状态
+POST /api/v1/projects/{project_id}/add-paths  扫描并登记已放入项目目录的文件
 GET  /api/v1/tasks              扫描任务
 GET  /api/v1/events             SSE 任务事件
 GET  /api/v1/duplicates         重复结果
+GET  /api/v1/duplicate-scopes  项目与增量批次结果范围及有效数量
+GET  /api/v1/duplicate-results 当前范围的游标分页结果
+DELETE /api/v1/duplicate-results 清理指定项目或增量批次范围的判定
+GET  /api/v1/duplicate-folder-groups  服务端文件夹聚合分页
+GET  /api/v1/duplicate-folder-groups/{group_key}/items  聚合组内条目分页
+POST /api/v1/duplicate-folder-groups/resolve  解析一个或多个完整聚合组的记录 ID
+POST /api/v1/projects/{project_id}/exclusions/remove-and-scan  原子取消排除并追加扫描
 GET  /api/v1/errors             扫描错误
 GET  /api/v1/settings           当前设置
 GET  /docs                      FastAPI 交互式文档
@@ -449,16 +504,19 @@ python3 -m pytest
 python3 scripts/generate_test_media.py test-media
 ```
 
-测试覆盖精确副本、重压缩、缩放、格式转换、裁剪、水印、边框、旋转、同主体不同画面反例、中文和空格路径、损坏媒体、扫描中文件消失、离线根目录、项目追加、任务状态与恢复、未变化跳过、视频重编码/缩放/首尾增删/片段/轻微变速/竖屏裁剪、十万条模拟记录的有界候选查询和数据库迁移。
+测试覆盖精确副本、重压缩、缩放、格式转换、裁剪、水印、边框、旋转、同主体不同画面反例、中文和空格路径、损坏媒体、扫描中文件消失、离线根目录、连续多批项目追加、追加特征复用与项目结果归属、任务状态与恢复、未变化跳过、视频重编码/缩放/首尾增删/片段/轻微变速/竖屏裁剪、十万条模拟记录的有界候选查询和数据库迁移。当前提交前完整测试为 `137 passed`。
 
 ## Windows 打包
 
 ```powershell
-python -m pip install -e ".[dev]"
-python -m PyInstaller --noconfirm --clean --windowed --name MediaDedup --paths src --collect-all tkinterdnd2 --add-data "src\mediadedup\db\migrations;mediadedup\db\migrations" src\mediadedup\app.py
+scripts\build_windows_client.bat
 ```
 
-以上命令打包的是兼容 Tk 客户端。当前推荐的服务端和 Windows WebView 客户端尚未提供正式安装器；开发部署使用源码、虚拟环境或 Docker。
+该脚本会安装 Windows WebView 客户端依赖并生成 `dist\MediaDedupClient\MediaDedupClient.exe`。打包会使用专属 ICO，并携带 Web favicon/标题栏资源；源码运行、PyInstaller 运行和任务栏使用同一套图标。Windows GUI 的设置页可测试、切换服务器并保存最近 10 个成功地址；切换失败时仍保留原服务器。
+
+客户端本身不内置业务页面，它始终加载所连接后端提供的 Web 界面。更新服务端页面时通常只需更新并重启后端；只有 `windows_client.py`、图标或客户端打包配置变化时才需要重新构建 EXE。
+
+如需查看完整命令，可直接打开 `scripts\build_windows_client.bat`。后端仍推荐使用源码、虚拟环境或 Docker 独立部署。
 
 FFmpeg 可以由用户安装并加入 `PATH`，也可以在确认许可证后随部署包提供。
 
@@ -477,12 +535,13 @@ MediaDedup/
 ├─ run_server.sh
 ├─ setup.sh
 ├─ scripts/
+│  ├─ build_windows_client.bat
 │  ├─ generate_test_media.py
 │  └─ select_python.bat
 ├─ src/mediadedup/
 │  ├─ api/              # FastAPI 接口和请求模型
 │  ├─ application/      # 前后端无关的应用服务
-│  ├─ db/               # SQLite、查询和 001–009 迁移
+│  ├─ db/               # SQLite、查询和 001–011 迁移
 │  ├─ domain/           # 存储与任务领域模型
 │  ├─ features/         # 文件、图片、视频和局部特征
 │  ├─ infrastructure/   # 数据目录、存储健康和持久化基础设施
@@ -490,7 +549,7 @@ MediaDedup/
 │  ├─ platform/         # 文件身份与路径规范化
 │  ├─ services/         # 扫描、缩略图、隔离和平台删除策略
 │  ├─ ui/               # 兼容 Tk/ttk 客户端
-│  ├─ web/              # Web 页面、样式和交互
+│  ├─ web/              # Web 页面、样式、交互和统一应用图标
 │  ├─ windows_client.py # Windows WebView 轻量客户端
 │  └─ runtime.py        # 服务组装
 └─ tests/

@@ -14,3 +14,4 @@ test-media/
 data/
 .env
 docker-data/
+/client.toml

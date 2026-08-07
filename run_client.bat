@@ -1,6 +1,7 @@
 @echo off
 setlocal
 cd /d "%~dp0"
+if not defined MEDIADEDUP_CLIENT_CONFIG set "MEDIADEDUP_CLIENT_CONFIG=%~dp0client.toml"
 call "%~dp0scripts\select_python.bat"
 if errorlevel 1 goto :failed
 set "PYTHONPATH=%~dp0src"

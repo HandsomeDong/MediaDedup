@@ -147,7 +147,8 @@ class ScanService:
                   progress: Callable[[int, int, str], None] | None = None,
                   project_id: int | None = None, target_project_id: int | None = None,
                   add_project_id: int | None = None,
-                  excluded_paths: Iterable[Path] = ()) -> tuple[int, list[tuple[int, InventoryItem, bool]]]:
+                  excluded_paths: Iterable[Path] = (),
+                  existing_job_id: int | None = None) -> tuple[int, list[tuple[int, InventoryItem, bool]]]:
         inputs = [Path(root) for root in roots]
         if mode == "project_full":
             # A configured NAS root may not currently exist. Preserve the configured root itself so
@@ -157,8 +158,11 @@ class ScanService:
             roots = list({normalize_path(path if path.is_dir() else path.parent):
                           path if path.is_dir() else path.parent for path in inputs}.values())
         self._active_storage_roots = roots
-        job_id = self.db.create_job(mode, inputs, project_id, target_project_id)
+        job_id = existing_job_id or self.db.create_job(mode, inputs, project_id, target_project_id)
         self._current_job_id = job_id
+        if existing_job_id is not None:
+            self.db.update_job(job_id, "running", processed=0, failed=0, total=0)
+            self.db.set_job_phase(job_id, "inventory")
         initial_state = "paused" if self.controller.state is ScanControl.PAUSED else "scanning"
         if initial_state == "paused":
             self.db.update_job(job_id, "paused")
@@ -196,7 +200,14 @@ class ScanService:
             media_id, changed = self.db.upsert_media(root_ids[normalize_path(root)], item)
             link_project_id = project_id if project_id is not None else add_project_id
             if link_project_id is not None:
+                was_project_member = self.db.project_has_media(link_project_id, media_id)
                 self.db.link_project_media(link_project_id, media_id, job_id)
+                if add_project_id is not None and not was_project_member and item.readable \
+                        and item.media_type is not MediaType.UNSUPPORTED:
+                    # A globally known file can already have a valid feature while not yet
+                    # belonging to this project. It still needs one project-scoped matching
+                    # pass so the result receives the correct project association.
+                    changed = True
             if target_project_id is not None and add_project_id is None and item.readable and item.media_type is not MediaType.UNSUPPORTED:
                 changed = True  # A scoped comparison must run even if this external file was seen globally before.
             items.append((media_id, item, changed))
@@ -241,7 +252,10 @@ class ScanService:
         return media_id, item, feature, quick, complete, False
 
     def _persist_result(self, result: tuple[int, InventoryItem, object | None, bytes | None, bytes | None, bool],
-                        target_project_id: int | None = None) -> list[tuple[int, int]]:
+                        target_project_id: int | None = None, *, job_id: int | None = None,
+                        project_scope_id: int | None = None,
+                        source_kind: str | None = None,
+                        batch_id: int | None = None) -> list[tuple[int, int]]:
         media_id, item, feature, quick, complete, skipped = result
         if skipped:
             return []
@@ -274,16 +288,21 @@ class ScanService:
         for match in matches:
             if match.level != "exact" and match.score < self.config.matching.display_similarity_threshold:
                 continue
-            match_id = self.db.save_match(match)
+            other_id = match.right_id if match.left_id == media_id else match.left_id
+            match_id = self.db.save_match(
+                match, project_id=project_scope_id, source_job_id=job_id,
+                source_kind=source_kind, batch_id=batch_id,
+                source_media_id=media_id if batch_id is not None else None,
+                project_media_id=other_id if batch_id is not None else None)
             if match_id is not None:
-                other_id = match.right_id if match.left_id == media_id else match.left_id
                 saved.append((match_id, other_id))
         return saved
 
     def _process_feature_items(self, job_id: int, pending: list[tuple[int, InventoryItem, bool]],
                                progress: Callable[[int, int, str], None] | None,
                                project_id: int | None, target_project_id: int | None,
-                               add_project_id: int | None, batch_id: int | None) -> tuple[int, int]:
+                               add_project_id: int | None, batch_id: int | None,
+                               source_kind: str | None = None) -> tuple[int, int]:
         counts = self.db.scan_job_item_counts(job_id)
         processed = counts["completed"] + counts["error"]
         failed = counts["error"]
@@ -299,11 +318,21 @@ class ScanService:
                     self.controller.checkpoint()
                     media_id, item, _ = futures[future]
                     try:
-                        matches = self._persist_result(future.result(), target_project_id)
+                        scope_project_id = project_id if project_id is not None else add_project_id
+                        # Only an external comparison owns an incremental
+                        # result scope. Add/unexclude batches are durable task
+                        # journals and their matches belong to the project.
+                        result_batch_id = (batch_id if project_id is None and add_project_id is None
+                                           else None)
+                        matches = self._persist_result(
+                            future.result(), target_project_id, job_id=job_id,
+                            project_scope_id=scope_project_id,
+                            source_kind=source_kind, batch_id=result_batch_id)
                         self.db.set_scan_job_items_state(job_id, [media_id], "completed")
                         if batch_id is not None:
                             status = "added" if add_project_id is not None else ("duplicate" if matches else "unique")
-                            self.db.add_incremental_item(batch_id, media_id, item.path, status, matches)
+                            batch_matches = (matches if project_id is None and add_project_id is None else [])
+                            self.db.add_incremental_item(batch_id, media_id, item.path, status, batch_matches)
                     except Exception as exc:
                         failed += 1
                         self.db.set_scan_job_items_state(job_id, [media_id], "error", str(exc))
@@ -349,13 +378,14 @@ class ScanService:
              progress: Callable[[int, int, str], None] | None = None,
              project_id: int | None = None, target_project_id: int | None = None,
              add_project_id: int | None = None, batch_id: int | None = None,
-             excluded_paths: Iterable[Path] = ()) -> int:
+             excluded_paths: Iterable[Path] = (), source_kind: str | None = None,
+             existing_job_id: int | None = None) -> int:
         job_id = 0
         self._current_job_id = 0
         processed = failed = 0
         try:
             job_id, items = self.inventory(roots, mode, progress, project_id, target_project_id,
-                                           add_project_id, excluded_paths)
+                                           add_project_id, excluded_paths, existing_job_id)
             if batch_id is not None:
                 self.db.set_incremental_batch_job(batch_id, job_id)
             pending = [entry for entry in items if entry[2] and entry[1].readable and entry[1].media_type is not MediaType.UNSUPPORTED]
@@ -369,7 +399,10 @@ class ScanService:
                         status = "added" if add_project_id is not None and item.readable else ("unique" if item.readable else "error")
                         self.db.add_incremental_item(batch_id, media_id, item.path, status, [])
             processed, failed = self._process_feature_items(job_id, pending, progress, project_id,
-                                                            target_project_id, add_project_id, batch_id)
+                                                            target_project_id, add_project_id, batch_id,
+                                                            source_kind or ("project_full" if project_id is not None
+                                                                            else "project_add" if add_project_id is not None
+                                                                            else None))
             self.db.update_job(job_id, "completed", processed, failed)
             self.db.set_job_phase(job_id, "completed")
             if project_id is not None:
@@ -443,7 +476,7 @@ class ScanService:
         self.db.set_project_scan_state(project_id, "scanning", done=0, total=0, current_path="追加项目文件")
         self.scan(inputs, "project_add", progress, target_project_id=project_id,
                   add_project_id=project_id, batch_id=batch_id,
-                  excluded_paths=self.project_exclusion_paths(project_id))
+                  excluded_paths=self.project_exclusion_paths(project_id), source_kind="project_add")
         return batch_id
 
     def add_project_exclusions(self, project_id: int, paths: Iterable[Path], path_type: str) -> int:
@@ -470,6 +503,63 @@ class ScanService:
             raise ValueError("扫描项目不存在")
         root = Path(project["path"])
         return [root / row["relative_path"] for row in self.db.list_project_exclusions(project_id)]
+
+    def validate_remove_exclusions(self, project_id: int,
+                                   exclusion_ids: Iterable[int]) -> tuple[list[int], list[Path]]:
+        """Return selected rule IDs and paths that become effectively scannable.
+
+        This preflight is deliberately write-free so the API can reject an offline
+        project or a stale selection without first dropping the user's exclusions.
+        """
+        project = self._online_project(project_id)
+        root = Path(project["path"]).resolve(strict=True)
+        requested = list(dict.fromkeys(int(value) for value in exclusion_ids))
+        if not requested:
+            raise ValueError("没有选择要取消的排除项")
+        rows = list(self.db.list_project_exclusions(project_id))
+        selected = [row for row in rows if int(row["id"]) in set(requested)]
+        if len(selected) != len(requested):
+            raise ValueError("部分排除项不存在或已被取消，请刷新后重试")
+        remaining = [row for row in rows if int(row["id"]) not in set(requested)]
+
+        def absolute(row) -> Path:
+            candidate = (root / str(row["relative_path"])).resolve(strict=True)
+            if candidate == root or not candidate.is_relative_to(root):
+                raise ValueError(f"排除项已越过项目目录边界：{candidate}")
+            return candidate
+
+        remaining_paths = [(absolute(row), str(row["path_type"])) for row in remaining]
+        newly_visible: list[Path] = []
+        for row in selected:
+            candidate = absolute(row)
+            still_excluded = any(
+                candidate == other or (kind == "folder" and candidate.is_relative_to(other))
+                for other, kind in remaining_paths)
+            if not still_excluded:
+                newly_visible.append(candidate)
+        # A selected parent directory already covers selected descendants.
+        effective: list[Path] = []
+        for candidate in sorted(newly_visible, key=lambda path: len(path.parts)):
+            if not any(candidate == parent or candidate.is_relative_to(parent) for parent in effective):
+                effective.append(candidate)
+        return requested, effective
+
+    def remove_exclusions_and_scan(self, project_id: int, exclusion_ids: Iterable[int],
+                                   progress: Callable[[int, int, str], None] | None = None) -> int:
+        ids, inputs = self.validate_remove_exclusions(project_id, exclusion_ids)
+        if not inputs:
+            removed = self.db.remove_project_exclusions(project_id, ids)
+            if removed != len(ids):
+                raise RuntimeError("排除项发生并发变化，未启动扫描")
+            return 0
+        batch_id, job_id = self.db.remove_exclusions_create_scan(project_id, ids, inputs)
+        self.db.set_project_scan_state(project_id, "scanning", done=0, total=0,
+                                       current_path="扫描取消排除后的内容", job_id=job_id)
+        self.scan(inputs, "project_unexclude", progress, target_project_id=project_id,
+                  add_project_id=project_id, batch_id=batch_id,
+                  excluded_paths=self.project_exclusion_paths(project_id),
+                  source_kind="project_unexclude", existing_job_id=job_id)
+        return batch_id
 
     def validate_add_paths(self, project_id: int, paths: Iterable[Path]) -> list[Path]:
         """Public write-free preflight used by the UI before it asks for confirmation."""
@@ -515,7 +605,7 @@ class ScanService:
             self.db.set_project_scan_state(project_id, "error", error=f"项目路径不存在：{path}")
             raise FileNotFoundError(f"项目路径不存在：{path}")
         return self.scan([path], "project_full", progress, project_id,
-                         excluded_paths=self.project_exclusion_paths(project_id))
+                         excluded_paths=self.project_exclusion_paths(project_id), source_kind="project_full")
 
     def retry_errors(self, job_id: int) -> int:
         with self.db.connect() as con:
@@ -548,7 +638,10 @@ class ScanService:
                                            current_path="继续追加项目文件")
         try:
             processed, failed = self._process_feature_items(job_id, pending, progress, project_id,
-                                                            target_project_id, add_project_id, batch_id)
+                                                            target_project_id, add_project_id, batch_id,
+                                                            ("project_full" if project_id is not None else
+                                                             "project_unexclude" if row["mode"] == "project_unexclude" else
+                                                             "project_add" if add_project_id is not None else None))
             self.db.update_job(job_id, "completed", processed, failed, total)
             self.db.set_job_phase(job_id, "completed")
             if project_id is not None:
@@ -598,14 +691,18 @@ class ScanService:
         roots = [Path(value) for value in json.loads(row["roots_json"])]
         if row["phase"] == "features" and sum(self.db.scan_job_item_counts(job_id).values()) > 0:
             return self._resume_feature_job(row, batch, progress)
-        self.db.update_job(job_id, "cancelled")
         self.controller.resume()
         if batch:
             target = int(row["target_project_id"])
             add_project_id = target if batch["mode"] == "add" else None
-            return self.scan(roots, "resume", progress, target_project_id=target,
+            return self.scan(roots, str(row["mode"]), progress, target_project_id=target,
                              add_project_id=add_project_id, batch_id=int(batch["id"]),
-                             excluded_paths=self.project_exclusion_paths(target) if add_project_id else ())
+                             excluded_paths=self.project_exclusion_paths(target) if add_project_id else (),
+                             source_kind=("project_unexclude" if row["mode"] == "project_unexclude"
+                                          else "project_add" if add_project_id else None),
+                             existing_job_id=job_id)
         project_id = row["project_id"]
-        return self.scan(roots, "resume", progress, project_id,
-                         excluded_paths=self.project_exclusion_paths(int(project_id)) if project_id else ())
+        return self.scan(roots, str(row["mode"]), progress, project_id,
+                         excluded_paths=self.project_exclusion_paths(int(project_id)) if project_id else (),
+                         source_kind="project_full" if project_id else None,
+                         existing_job_id=job_id)

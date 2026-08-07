@@ -149,6 +149,11 @@ def test_web_live_updates_use_sse_without_periodic_full_page_repaint() -> None:
     assert "function fitPreviewMedia" in script
     assert "Math.min(availableWidth/sourceWidth,availableHeight/sourceHeight)" in script
     assert "window.addEventListener('resize'" in script
+    assert "document.body.dataset.page = targetPage" in script
+    assert 'body[data-page="duplicates"] main' in stylesheet
+    assert "grid-template-rows:minmax(285px,52fr) minmax(225px,48fr)" in stylesheet
+
+
     assert "app.css?v=" in index and "app.js?v=" in index
     assert "window.pywebview.api.reveal_path" in script
     assert "文件已移动或不存在，已打开最近仍可访问的父文件夹" in script
@@ -167,6 +172,18 @@ def test_web_live_updates_use_sse_without_periodic_full_page_repaint() -> None:
     assert "`/tasks/jobs/${job.id}/cancel`" in script
     assert "canPause" in script and "canResume" in script and "canCancel" in script
     assert "duplicates-workspace" in script
+    assert "DUPLICATE_WINDOW_SIZE=180" in script
+    assert "duplicateVirtualRowsHtml" in script
+    assert "new AbortController()" in script
+    assert "重试加载" in script
+    assert "loaded_before=" in script
+    assert "limit=1000" in script
+    assert "/duplicate-scopes" in script
+    assert "if str(row[\"mode\"]) == \"compare\"" not in script
+    assert "这里只展示一次性外部增量查重任务" in script
+    assert "project.active_job_id" in script
+    assert "项目当前累计文件数" in script
+    assert "/duplicate-folder-groups" in script
     assert "duplicate-inspector" in script
     assert "duplicate-actions" in script
     assert "function syncGroupCheckbox" in script
@@ -199,3 +216,18 @@ def test_web_live_updates_use_sse_without_periodic_full_page_repaint() -> None:
     assert "document.querySelectorAll('dialog[open]')" in script
     assert "host.appendChild(element)" in script
     assert "nameInput.focus()" in script
+
+
+def test_web_shell_uses_content_fingerprint_and_disables_stale_cache(tmp_path: Path) -> None:
+    services = create_services(data_root=tmp_path / "data", bootstrap_path=tmp_path / "bootstrap.toml")
+    client = TestClient(create_api_app(services))
+
+    page = client.get("/")
+    assert page.status_code == 200
+    assert "__ASSET_VERSION__" not in page.text
+    assert "/assets/app.js?v=" in page.text and "/assets/app.css?v=" in page.text
+    assert page.headers["cache-control"].startswith("no-store")
+
+    asset = client.get("/assets/app.js")
+    assert asset.status_code == 200
+    assert asset.headers["cache-control"].startswith("no-store")

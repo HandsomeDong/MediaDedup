@@ -2,28 +2,30 @@ name: mediadedup
 
 services:
   server:
-      user: "1028:100"
-      build:
-        context: .
-        dockerfile: Dockerfile
-
-      container_name: mediadedup
-
-      restart: unless-stopped
-
-      ports:
-        - "8765:8765"
-
-      environment:
-        TZ: Asia/Shanghai
-        MEDIADEDUP_DATA_DIR: /data
-        MEDIADEDUP_MEDIA_ROOTS: /media
-        MEDIADEDUP_INCREMENTAL_ROOTS: /incoming
-
-      volumes:
-        - /volume1/private/dedup:/var/lib/mediadedup
-        - /volume1/private/dedup/data:/data
-        - /volume1/private/resource:/media
-        - /volume1/private/dedup/incoming:/incoming
-
-      mem_limit: 1g
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: mediadedup
+    restart: unless-stopped
+    ports:
+      - "8765:8765"
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      MEDIADEDUP_DATA_DIR: /var/lib/mediadedup
+      MEDIADEDUP_MEDIA_ROOTS: /media
+      MEDIADEDUP_INCREMENTAL_ROOTS: /incoming
+    volumes:
+      - type: bind
+        source: ${MEDIADEDUP_DATA_PATH:?请在 .env 中设置 MEDIADEDUP_DATA_PATH}
+        target: /var/lib/mediadedup
+      - type: bind
+        source: ${MEDIADEDUP_MEDIA_PATH:?请在 .env 中设置 MEDIADEDUP_MEDIA_PATH}
+        target: /media
+      - type: bind
+        source: ${MEDIADEDUP_INCREMENTAL_PATH:?请在 .env 中设置 MEDIADEDUP_INCREMENTAL_PATH}
+        target: /incoming
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=512m
+    mem_limit: ${MEDIADEDUP_MEMORY_LIMIT:-2g}

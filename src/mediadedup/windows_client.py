@@ -11,7 +11,8 @@ import urllib.error
 import urllib.request
 import uuid
 import webbrowser
-from dataclasses import dataclass
+import sys
+from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
 from urllib.parse import urlparse
 
@@ -20,8 +21,13 @@ def client_config_path() -> Path:
     override = os.environ.get("MEDIADEDUP_CLIENT_CONFIG")
     if override:
         return Path(override).expanduser().resolve()
-    base = Path(os.environ.get("LOCALAPPDATA", Path.home() / ".config"))
-    return base / "MediaDedup Client" / "client.toml"
+    if getattr(sys, "frozen", False):
+        # Green/portable build: keep all client preferences beside the EXE.
+        base = Path(sys.executable).resolve().parent
+    else:
+        # Source/console launch: the launcher sets cwd to the repository root.
+        base = Path.cwd().resolve()
+    return base / "client.toml"
 
 
 def normalize_server_url(value: str) -> str:
@@ -42,6 +48,7 @@ class ClientConfig:
     width: int = 1360
     height: int = 860
     use_embedded_webview: bool = True
+    recent_servers: list[str] = field(default_factory=list)
 
     @classmethod
     def load(cls, path: Path | None = None) -> "ClientConfig":
@@ -51,16 +58,33 @@ class ClientConfig:
         defaults = cls()
         with path.open("rb") as handle:
             raw = tomllib.load(handle).get("client", {})
+        recent = []
+        for value in raw.get("recent_servers", []):
+            try:
+                normalized = normalize_server_url(str(value))
+            except ValueError:
+                continue
+            if normalized not in recent:
+                recent.append(normalized)
         return cls(str(raw.get("server_url", defaults.server_url)), int(raw.get("width", defaults.width)),
                    int(raw.get("height", defaults.height)),
-                   bool(raw.get("use_embedded_webview", defaults.use_embedded_webview)))
+                   bool(raw.get("use_embedded_webview", defaults.use_embedded_webview)), recent[:10])
+
+    def remember_server(self, value: str) -> str:
+        url = normalize_server_url(value)
+        self.server_url = url
+        self.recent_servers = [url, *(item for item in self.recent_servers if item != url)][:10]
+        return url
 
     def save(self, path: Path | None = None) -> Path:
         path = Path(path or client_config_path())
         path.parent.mkdir(parents=True, exist_ok=True)
         url = normalize_server_url(self.server_url)
-        text = ("[client]\n" f'server_url = "{url}"\n' f"width = {self.width}\n"
-                f"height = {self.height}\n" f"use_embedded_webview = {'true' if self.use_embedded_webview else 'false'}\n")
+        recent = [url, *(item for item in self.recent_servers if item != url)][:10]
+        self.recent_servers = recent
+        text = ("[client]\n" f"server_url = {json.dumps(url)}\n" f"width = {self.width}\n"
+                f"height = {self.height}\n" f"use_embedded_webview = {'true' if self.use_embedded_webview else 'false'}\n"
+                f"recent_servers = {json.dumps(recent, ensure_ascii=False)}\n")
         fd, temporary = tempfile.mkstemp(prefix="client-", suffix=".tmp", dir=path.parent)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -94,6 +118,11 @@ def resolve_windows_client_path(server_url: str, server_path: str,
     with urllib.request.urlopen(request, timeout=timeout) as response:
         result = json.loads(response.read().decode("utf-8"))
     client_path = str(result.get("path") or "")
+    if (not result.get("available") or not client_path) \
+            and PureWindowsPath(server_path).is_absolute():
+        # Stay compatible with an older backend: a local drive/UNC server
+        # path is already directly usable by the Windows client.
+        return str(PureWindowsPath(server_path))
     if not result.get("available") or not PureWindowsPath(client_path).is_absolute():
         raise ValueError("该文件所在根目录尚未配置有效的 Windows 访问路径")
     return client_path
@@ -126,11 +155,24 @@ def open_in_windows_explorer(client_path: str) -> tuple[str, bool]:
     return directory, False
 
 
+def packaged_asset(name: str) -> Path:
+    roots = [Path(getattr(sys, "_MEIPASS", "")) / "mediadedup" / "web" / "assets"
+             if getattr(sys, "_MEIPASS", None) else None,
+             Path(__file__).resolve().parent / "web" / "assets"]
+    for root in roots:
+        if root is not None and (root / name).is_file():
+            return root / name
+    raise FileNotFoundError(f"应用资源不存在：{name}")
+
+
 class WindowsClientBridge:
     """Narrow WebView bridge: resolve server paths through the trusted backend."""
 
-    def __init__(self, server_url: str) -> None:
+    def __init__(self, server_url: str, config: ClientConfig | None = None,
+                 config_path: Path | None = None) -> None:
         self.server_url = normalize_server_url(server_url)
+        self.config = config
+        self.config_path = config_path
 
     def reveal_path(self, server_path: str) -> dict[str, object]:
         try:
@@ -141,12 +183,51 @@ class WindowsClientBridge:
         except BaseException as exc:
             return {"ok": False, "error": str(exc)}
 
+    def client_info(self) -> dict[str, object]:
+        recent = self.config.recent_servers if self.config else [self.server_url]
+        return {"embedded": True, "server_url": self.server_url,
+                "recent_servers": list(recent)}
+
+    def test_server(self, value: str) -> dict[str, object]:
+        try:
+            url = normalize_server_url(value)
+            health = check_server(url)
+            return {"ok": True, "url": url, "server_version": health.get("server_version")}
+        except BaseException as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def switch_server(self, value: str) -> dict[str, object]:
+        result = self.test_server(value)
+        if not result.get("ok"):
+            return result
+        url = str(result["url"])
+        if self.config is not None:
+            self.config.remember_server(url)
+            self.config.save(self.config_path)
+        self.server_url = url
+        return {**result, "recent_servers": list(self.config.recent_servers if self.config else [url])}
+
+    def remove_server(self, value: str) -> dict[str, object]:
+        if self.config is None:
+            return {"ok": False, "error": "客户端配置不可用"}
+        url = normalize_server_url(value)
+        if url == self.server_url:
+            return {"ok": False, "error": "不能删除当前正在连接的服务器"}
+        self.config.recent_servers = [item for item in self.config.recent_servers if item != url]
+        self.config.save(self.config_path)
+        return {"ok": True, "recent_servers": list(self.config.recent_servers)}
+
 
 def _connection_dialog(config: ClientConfig) -> bool:
     import tkinter as tk
     from tkinter import messagebox
 
     root = tk.Tk()
+    try:
+        root._mediadedup_icon = tk.PhotoImage(file=str(packaged_asset("app-icon.png")))
+        root.iconphoto(True, root._mediadedup_icon)
+    except (OSError, tk.TclError):
+        pass
     root.title("MediaDedup — 连接后端")
     root.geometry("520x235")
     root.resizable(False, False)
@@ -169,6 +250,7 @@ def _connection_dialog(config: ClientConfig) -> bool:
             root.update_idletasks()
             health = check_server(url)
             config.server_url = url
+            config.remember_server(url)
             config.save()
             accepted = True
             root.destroy()
@@ -197,10 +279,22 @@ def open_client(config: ClientConfig) -> str:
             # normal browser.  Use a unique document URL and an ephemeral profile so
             # an updated server cannot accidentally execute an older app.js bundle.
             client_url = f"{url}/?client_session={uuid.uuid4().hex}"
+            bridge = WindowsClientBridge(url, config, client_config_path())
             webview.create_window("MediaDedup", client_url, width=config.width, height=config.height,
                                   min_size=(960, 640), background_color="#08101c",
-                                  js_api=WindowsClientBridge(url))
-            webview.start(gui="edgechromium", private_mode=True)
+                                  js_api=bridge)
+            try:
+                import ctypes
+                ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("MediaDedup.Client")
+            except (AttributeError, OSError):
+                pass
+            # Give every process its own disposable WebView2 user-data folder.
+            # This is stronger than private mode alone and prevents an older
+            # profile from serving stale HTML, JavaScript or CSS.
+            with tempfile.TemporaryDirectory(prefix="mediadedup-webview-") as webview_storage:
+                webview.start(gui="edgechromium", private_mode=True,
+                              storage_path=webview_storage,
+                              icon=str(packaged_asset("app-icon.ico")))
             return "webview2"
         except (ImportError, RuntimeError):
             pass
@@ -223,6 +317,7 @@ def main() -> int:
     except (OSError, ValueError, urllib.error.URLError, ConnectionError):
         if not _connection_dialog(config):
             return 1
+    config.remember_server(config.server_url)
     config.save()
     open_client(config)
     return 0

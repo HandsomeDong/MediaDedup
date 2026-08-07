@@ -187,7 +187,9 @@ def test_suspended_project_scan_is_persisted_and_resumable(
     assert database.get_project(project_id)["scan_state"] == "paused"
 
     resumed_job = scanner.resume_job(paused_job)
-    assert resumed_job != paused_job
+    # Inventory-phase recovery now resumes the durable job itself instead of
+    # cancelling it and creating a visually confusing replacement job.
+    assert resumed_job == paused_job
     with database.connect() as con:
         assert con.execute("SELECT status FROM scan_job WHERE id=?", (resumed_job,)).fetchone()[0] == "completed"
         assert con.execute("SELECT scan_status FROM media_item WHERE path=?", (str(target),)).fetchone()[0] == "featured"

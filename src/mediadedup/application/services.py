@@ -6,6 +6,8 @@ import os
 import re
 import subprocess
 import sys
+import base64
+import json
 from collections import deque
 from pathlib import Path, PureWindowsPath
 from typing import Any, Callable
@@ -141,6 +143,120 @@ class ResultApplicationService:
                  "newest_at": items[0]["updated_at"],
                  "levels": sorted({str(item["similarity_level"]) for item in items}), "items": items}
                 for key, items in groups.items()]
+
+    @staticmethod
+    def _encode_cursor(values: list[Any]) -> str:
+        raw = json.dumps(values, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+    @staticmethod
+    def _decode_cursor(value: str | None, expected: int) -> list[Any] | None:
+        if not value:
+            return None
+        try:
+            raw = base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+            decoded = json.loads(raw.decode("utf-8"))
+        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            raise ValueError("无效的重复结果分页游标") from exc
+        if not isinstance(decoded, list) or len(decoded) != expected:
+            raise ValueError("无效的重复结果分页游标")
+        return decoded
+
+    @staticmethod
+    def _group_key(left_folder: str, right_folder: str) -> str:
+        return ResultApplicationService._encode_cursor([left_folder, right_folder])
+
+    def duplicate_scopes(self, minimum_similarity: float | None = None) -> dict[str, Any]:
+        threshold = (self.config.matching.display_similarity_threshold
+                     if minimum_similarity is None else minimum_similarity)
+        scopes = self.db.list_duplicate_scopes(threshold)
+        return {"projects": [to_dict(row) for row in scopes["projects"]],
+                "batches": [to_dict(row) for row in scopes["batches"]],
+                "minimum_similarity": threshold}
+
+    def duplicate_page(self, scope_type: str, scope_id: int, *, limit: int = 1000,
+                       minimum_similarity: float | None = None, snapshot: str | None = None,
+                       cursor: str | None = None, loaded_before: int = 0) -> dict[str, Any]:
+        threshold = (self.config.matching.display_similarity_threshold
+                     if minimum_similarity is None else minimum_similarity)
+        decoded = self._decode_cursor(cursor, 2)
+        page_cursor = (str(decoded[0]), int(decoded[1])) if decoded else None
+        rows, total, snapshot = self.db.scoped_match_page(
+            scope_type, scope_id, threshold, limit, snapshot, page_cursor)
+        items = [to_dict(row) for row in rows]
+        cumulative = max(0, loaded_before) + len(items)
+        next_cursor = None
+        if cumulative < total and items:
+            last = items[-1]
+            next_cursor = self._encode_cursor([last["updated_at"], int(last["id"])])
+        return {"items": items, "total_count": total, "loaded_count": cumulative,
+                "next_cursor": next_cursor, "has_more": bool(next_cursor),
+                "snapshot": snapshot, "minimum_similarity": threshold}
+
+    def duplicate_folder_groups(self, scope_type: str, scope_id: int, *, limit: int = 200,
+                                minimum_similarity: float | None = None,
+                                snapshot: str | None = None,
+                                cursor: str | None = None,
+                                loaded_before: int = 0) -> dict[str, Any]:
+        threshold = (self.config.matching.display_similarity_threshold
+                     if minimum_similarity is None else minimum_similarity)
+        decoded = self._decode_cursor(cursor, 3)
+        page_cursor = tuple(str(value) for value in decoded) if decoded else None
+        rows, total, snapshot = self.db.scoped_folder_group_page(
+            scope_type, scope_id, threshold, limit, snapshot, page_cursor)  # type: ignore[arg-type]
+        items = []
+        for row in rows:
+            item = to_dict(row)
+            item["count"] = int(item.pop("item_count"))
+            item["key"] = self._group_key(str(item["left_folder"]), str(item["right_folder"]))
+            item["levels"] = str(item.get("levels") or "").split(",")
+            items.append(item)
+        cumulative = max(0, loaded_before) + len(items)
+        next_cursor = None
+        if cumulative < total and items:
+            last = items[-1]
+            next_cursor = self._encode_cursor(
+                [last["newest_at"], last["left_folder"], last["right_folder"]])
+        return {"items": items, "total_count": total, "loaded_count": cumulative,
+                "next_cursor": next_cursor, "has_more": bool(next_cursor),
+                "snapshot": snapshot, "minimum_similarity": threshold}
+
+    def duplicate_folder_ids(self, scope_type: str, scope_id: int, group_key: str,
+                             minimum_similarity: float | None = None) -> list[int]:
+        folders = self._decode_cursor(group_key, 2)
+        assert folders is not None
+        threshold = (self.config.matching.display_similarity_threshold
+                     if minimum_similarity is None else minimum_similarity)
+        return self.db.scoped_folder_match_ids(scope_type, scope_id, threshold,
+                                               str(folders[0]), str(folders[1]))
+
+    def duplicate_folder_items(self, scope_type: str, scope_id: int, group_key: str, *,
+                               limit: int = 1000, minimum_similarity: float | None = None,
+                               snapshot: str | None = None, cursor: str | None = None,
+                               loaded_before: int = 0) -> dict[str, Any]:
+        folders = self._decode_cursor(group_key, 2)
+        assert folders is not None
+        threshold = (self.config.matching.display_similarity_threshold
+                     if minimum_similarity is None else minimum_similarity)
+        decoded = self._decode_cursor(cursor, 2)
+        page_cursor = (str(decoded[0]), int(decoded[1])) if decoded else None
+        rows, total, snapshot = self.db.scoped_folder_match_page(
+            scope_type, scope_id, threshold, str(folders[0]), str(folders[1]),
+            limit, snapshot, page_cursor)
+        items = [to_dict(row) for row in rows]
+        cumulative = max(0, loaded_before) + len(items)
+        next_cursor = None
+        if cumulative < total and items:
+            last = items[-1]
+            next_cursor = self._encode_cursor([last["updated_at"], int(last["id"])])
+        return {"items": items, "total_count": total, "loaded_count": cumulative,
+                "next_cursor": next_cursor, "has_more": bool(next_cursor),
+                "snapshot": snapshot, "minimum_similarity": threshold,
+                "group_key": group_key}
+
+    def clear_scope(self, scope_type: str, scope_id: int) -> dict[str, int]:
+        unlinked, deleted = self.db.clear_duplicate_scope(scope_type, scope_id)
+        return {"unlinked": unlinked, "deleted": deleted}
 
     def ignore(self, match_ids: list[int]) -> int:
         changed = 0
@@ -305,8 +421,23 @@ class TaskApplicationService:
             self._thread.start()
             return operation_id
 
+    def _ensure_project_has_no_unfinished_job(self, project_id: int) -> None:
+        """Reject a second workflow while durable work for the project can resume."""
+        self.db.reconcile_task_states()
+        with self.db.connect() as con:
+            row = con.execute("""SELECT id,status FROM scan_job
+                WHERE (project_id=? OR target_project_id=?)
+                  AND status IN ('running','paused','waiting_for_storage','retrying','cancelling')
+                ORDER BY id DESC LIMIT 1""", (project_id, project_id)).fetchone()
+        if row is not None:
+            raise RuntimeError(
+                f"项目仍有未结束任务 #{row['id']}（{row['status']}），请先恢复或取消该任务"
+            )
+
     def start_project_scan(self, project_id: int) -> str:
-        return self._begin(lambda scanner, progress: scanner.scan_project(project_id, progress))
+        with self._lock:
+            self._ensure_project_has_no_unfinished_job(project_id)
+            return self._begin(lambda scanner, progress: scanner.scan_project(project_id, progress))
 
     def _incremental_input_paths(self, paths: list[str]) -> list[Path]:
         if not self.config.storage.incremental_browse_roots:
@@ -331,11 +462,23 @@ class TaskApplicationService:
         return resolved
 
     def start_project_incremental(self, project_id: int, paths: list[str], *, add: bool = False) -> str:
-        if add:
-            resolved = [Path(path) for path in paths]
-            return self._begin(lambda scanner, progress: scanner.add_paths_to_project(project_id, resolved, progress))
-        resolved = self._incremental_input_paths(paths)
-        return self._begin(lambda scanner, progress: scanner.project_incremental_scan(project_id, resolved, progress))
+        with self._lock:
+            self._ensure_project_has_no_unfinished_job(project_id)
+            if add:
+                resolved = [Path(path) for path in paths]
+                return self._begin(lambda scanner, progress: scanner.add_paths_to_project(project_id, resolved, progress))
+            resolved = self._incremental_input_paths(paths)
+            return self._begin(lambda scanner, progress: scanner.project_incremental_scan(project_id, resolved, progress))
+
+    def remove_exclusions_and_scan(self, project_id: int, exclusion_ids: list[int]) -> str:
+        with self._lock:
+            self._ensure_project_has_no_unfinished_job(project_id)
+            # Complete the write-free preflight while holding the task lock. If
+            # validation fails, exclusions remain untouched and no task exists.
+            ScanService(self.db, self.config, self.storage).validate_remove_exclusions(
+                project_id, exclusion_ids)
+            return self._begin(lambda scanner, progress: scanner.remove_exclusions_and_scan(
+                project_id, exclusion_ids, progress))
 
     def _job_row(self, job_id: int):
         with self.db.connect() as con:
@@ -560,6 +703,10 @@ class ApplicationServices:
                     if selected is None or score > selected[0]:
                         selected = (score, server_root, relative, windows_root)
         if selected is None:
+            original = PureWindowsPath(path_text)
+            if original.is_absolute():
+                return {"available": True, "path": str(original), "server_path": path_text,
+                        "mapping_root": None, "used_original_path": True}
             return {"available": False, "path": None, "server_path": str(candidate_variants[0]),
                     "mapping_root": None}
         _, server_root, relative, windows_root = selected
@@ -661,7 +808,10 @@ class ApplicationServices:
         return self.browse_storage_directory(path_text, "media")
 
     def incremental_batches(self, project_id: int | None = None) -> list[dict[str, Any]]:
-        return [to_dict(row) for row in self.database.list_incremental_batches(project_id)]
+        # Add/unexclude batches remain durable task journals for resume and
+        # auditing. They belong to the project, not the one-off compare UI.
+        return [to_dict(row) for row in self.database.list_incremental_batches(project_id)
+                if str(row["mode"]) == "compare"]
 
     def incremental_matches(self, batch_id: int) -> list[dict[str, Any]]:
         return [to_dict(row) for row in self.database.list_incremental_matches(

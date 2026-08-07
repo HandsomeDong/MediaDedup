@@ -17,3 +17,31 @@ button:disabled{opacity:.42;cursor:not-allowed;filter:none;border-color:#2b3b50}
 
 .incremental-browser-start{margin-top:15px}.input-button-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px}.input-button-row input{width:100%;background:#0a1421;color:white;border:1px solid #334860;border-radius:8px;padding:10px}.incremental-path-input{min-height:92px;max-height:150px}.picker-navigation{margin:10px 0}.picker-current{display:block;padding:10px 12px;border:1px solid #347094;border-radius:8px;background:#102c43;margin-bottom:10px}.picker-columns{display:grid;grid-template-columns:1fr 1.35fr;gap:12px}.picker-columns h3{font-size:13px;color:#bcd0e7;margin:5px 0 8px}.picker-list{height:min(42vh,390px);overflow:auto;border:1px solid var(--line);border-radius:9px;padding:7px;background:#08121f}.picker-entry{min-height:38px;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 8px;border-bottom:1px solid #1c2c42;word-break:break-all}.picker-entry:last-child{border-bottom:0}.picker-entry label,.picker-entry span{min-width:0}.picker-file{cursor:pointer}.picker-file small{flex:0 0 auto;color:var(--muted)}#incremental-picker-count{margin-right:auto}
 @media(max-width:720px){.input-button-row,.picker-columns{grid-template-columns:1fr}.picker-list{height:28vh}}
+
+/* Scoped duplicate browsing and application branding. */
+.brand .mark{width:42px;height:42px;min-width:42px;border-radius:13px;display:block;object-fit:cover;background:#0b1421;box-shadow:0 8px 24px #43c8ff44}
+.duplicate-table tbody tr:not(.virtual-spacer){height:50px}.duplicate-table tbody td{height:50px;max-height:50px}.duplicate-table tbody .path-full{white-space:nowrap!important;overflow:hidden!important;text-overflow:ellipsis!important}.duplicate-table .virtual-spacer td{padding:0;border:0;background:transparent!important}
+.duplicate-scope-bar{display:grid;grid-template-columns:auto minmax(260px,1fr);gap:16px;align-items:end;margin-bottom:14px}.duplicate-scope-bar .tabs{margin:0}.duplicate-scope-bar .tabs button.active{background:#25577e;border-color:var(--blue)}.duplicate-scope-select label{margin-bottom:4px}.duplicate-load-status{padding:8px 10px;color:var(--muted);font-size:12px}.duplicate-scroll{overflow:auto;max-height:46vh;scrollbar-gutter:stable}.duplicate-table tbody tr,.group-detail-scroll tbody tr{content-visibility:auto;contain-intrinsic-size:44px}.scroll-sentinel,.group-load-more{text-align:center;color:var(--muted);font-size:12px;padding:10px}.duplicate-group-list{border:1px solid var(--line);border-radius:10px;padding:8px}.group-detail-scroll{max-height:38vh}.server-switch-panel code{word-break:break-all}.recent-server-list{display:grid;gap:8px;margin-top:12px}.recent-server-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;align-items:center}
+@media(max-width:900px){.duplicate-scope-bar{grid-template-columns:1fr}.duplicate-scroll{max-height:42vh}}
+
+/* Keep the complete duplicate-review workspace inside an ordinary desktop
+   window while giving the result rows substantially more vertical space. */
+@media(min-width:901px){
+body[data-page="duplicates"] main{padding-top:22px;padding-bottom:12px}
+body[data-page="duplicates"] header{margin-bottom:14px}
+.duplicates-workspace{height:calc(100dvh - 112px);min-height:530px;grid-template-rows:minmax(285px,52fr) minmax(225px,48fr);gap:10px}
+.duplicate-list-panel,.duplicate-inspector-panel{padding:12px 14px}
+.duplicate-scope-bar{grid-template-columns:auto minmax(240px,1fr);gap:10px;align-items:center;margin-bottom:6px}
+.duplicate-scope-bar .tabs{gap:5px}
+.duplicate-scope-bar .tabs button{padding:5px 9px;border-radius:7px;font-size:12px;line-height:1.2}
+.duplicate-scope-select{display:grid;grid-template-columns:auto minmax(0,1fr);gap:7px;align-items:center}
+.duplicate-scope-select label{margin:0;font-size:10px}
+.duplicate-scope-select select{height:32px;padding:5px 8px;font-size:12px}
+.duplicate-list-panel>.panel-head{margin-bottom:4px}
+.duplicate-list-panel>.panel-head h2{font-size:15px}
+.duplicate-list-panel>.panel-head small{font-size:10px}
+.duplicate-list-panel .view-switch button{padding:5px 8px;font-size:11px}
+.duplicate-load-status{padding:5px 8px}
+.duplicate-inspector-panel>.panel-head{margin-bottom:7px}
+.duplicate-inspector .preview-media{height:clamp(125px,18vh,190px)}
+}

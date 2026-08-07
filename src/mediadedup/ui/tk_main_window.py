@@ -696,7 +696,8 @@ class MainWindow:
     def refresh_incremental_batches(self) -> None:
         if not hasattr(self, "incremental_batch"):
             return
-        rows = self.database.list_incremental_batches()
+        rows = [row for row in self.database.list_incremental_batches()
+                if str(row["mode"]) == "compare"]
         self.incremental_batch_ids = {
             f"#{row['id']} · {row['project_name']} · {'相对查重' if row['mode']=='compare' else '追加入库'} · {row['status']} · {format_local_timestamp(row['created_at'])}": int(row["id"])
             for row in rows

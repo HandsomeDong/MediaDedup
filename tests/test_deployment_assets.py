@@ -1,5 +1,7 @@
 from pathlib import Path
 
+from PIL import Image
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -52,3 +54,17 @@ def test_posix_setup_and_server_launchers_cover_first_run_configuration() -> Non
     assert "--data-root" in launcher and "--media-root" in launcher
     assert "--incremental-root" in launcher
     assert "First start requires" in launcher
+
+
+def test_custom_application_icon_is_used_by_web_and_windows_build() -> None:
+    assets = ROOT / "src" / "mediadedup" / "web" / "assets"
+    index = (ROOT / "src" / "mediadedup" / "web" / "index.html").read_text(encoding="utf-8")
+    client = (ROOT / "src" / "mediadedup" / "windows_client.py").read_text(encoding="utf-8")
+    build = (ROOT / "scripts" / "build_windows_client.bat").read_text(encoding="utf-8")
+    assert (assets / "app-icon.png").is_file() and (assets / "app-icon.ico").is_file()
+    with Image.open(assets / "app-icon.ico") as icon:
+        assert {(16, 16), (32, 32), (48, 48), (256, 256)}.issubset(icon.ico.sizes())
+    assert "app-icon.png" in index
+    assert "__ASSET_VERSION__" in index
+    assert "SetCurrentProcessExplicitAppUserModelID" in client
+    assert '--icon "src\\mediadedup\\web\\assets\\app-icon.ico"' in build

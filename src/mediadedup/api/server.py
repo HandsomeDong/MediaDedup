@@ -2,16 +2,18 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import shutil
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from mediadedup.api.schemas import (ConfirmationRequest, DataRootRequest, ExclusionsRequest,
+                                    DuplicateScopeRequest, FolderGroupSelectionRequest,
                                     IdsRequest, MatchActionRequest, PathsRequest, ProjectCreate,
                                     PermanentDeleteConfirmation,
                                     ProjectRelocate, ProjectRename, SettingsUpdate,
@@ -36,11 +38,20 @@ def create_api_app(services: ApplicationServices | None = None, *, data_root: Pa
     app = FastAPI(title="MediaDedup Server", version=SERVER_VERSION,
                   description="本地媒体查重服务；不会上传媒体内容。")
     app.state.services = services
+    web_root = Path(__file__).resolve().parents[1] / "web"
+    asset_hasher = hashlib.sha256()
+    for asset_name in ("app.css", "app.js", "app-icon.png"):
+        asset_hasher.update((web_root / "assets" / asset_name).read_bytes())
+    web_asset_version = asset_hasher.hexdigest()[:16]
+    index_html = (web_root / "index.html").read_text(encoding="utf-8").replace(
+        "__ASSET_VERSION__", web_asset_version
+    )
+    app.state.web_asset_version = web_asset_version
 
     @app.middleware("http")
     async def prevent_stale_web_client_assets(request: Request, call_next):
         response = await call_next(request)
-        if request.url.path == "/" or request.url.path.startswith("/assets/"):
+        if not request.url.path.startswith("/api/"):
             response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
             response.headers["Pragma"] = "no-cache"
         return response
@@ -140,6 +151,13 @@ def create_api_app(services: ApplicationServices | None = None, *, data_root: Pa
     @app.delete("/api/v1/projects/{project_id}/exclusions")
     def remove_project_exclusions(project_id: int, body: IdsRequest) -> dict[str, int]:
         return {"removed": services.projects.remove_exclusions(project_id, body.ids)}
+
+    @app.post("/api/v1/projects/{project_id}/exclusions/remove-and-scan", status_code=202)
+    def remove_project_exclusions_and_scan(project_id: int, body: IdsRequest) -> dict[str, Any]:
+        try:
+            return {"operation_id": services.tasks.remove_exclusions_and_scan(project_id, body.ids)}
+        except BaseException as exc:
+            raise _translate_error(exc) from exc
 
     @app.post("/api/v1/projects/{project_id}/recycle-paths")
     def recycle_project_paths(project_id: int, body: PathsRequest) -> dict[str, int]:
@@ -250,6 +268,73 @@ def create_api_app(services: ApplicationServices | None = None, *, data_root: Pa
         if view == "grouped":
             return services.results.grouped_duplicates(limit, minimum_similarity)
         return services.results.duplicates(limit, minimum_similarity)
+
+    @app.get("/api/v1/duplicate-scopes")
+    def duplicate_scopes(minimum_similarity: float | None = Query(default=None, ge=0, le=1)):
+        return services.results.duplicate_scopes(minimum_similarity)
+
+    @app.get("/api/v1/duplicate-results")
+    def duplicate_results(scope_type: str = Query(pattern="^(project|batch)$"),
+                          scope_id: int = Query(gt=0),
+                          limit: int = Query(1000, ge=1, le=1000),
+                          minimum_similarity: float | None = Query(default=None, ge=0, le=1),
+                          snapshot: str | None = None, cursor: str | None = None,
+                          loaded_before: int = Query(0, ge=0)):
+        try:
+            return services.results.duplicate_page(
+                scope_type, scope_id, limit=limit, minimum_similarity=minimum_similarity,
+                snapshot=snapshot, cursor=cursor, loaded_before=loaded_before)
+        except BaseException as exc:
+            raise _translate_error(exc) from exc
+
+    @app.delete("/api/v1/duplicate-results")
+    def clear_duplicate_results(body: DuplicateScopeRequest) -> dict[str, int]:
+        try:
+            return services.results.clear_scope(body.scope_type, body.scope_id)
+        except BaseException as exc:
+            raise _translate_error(exc) from exc
+
+    @app.get("/api/v1/duplicate-folder-groups")
+    def duplicate_folder_groups(scope_type: str = Query(pattern="^(project|batch)$"),
+                                scope_id: int = Query(gt=0),
+                                limit: int = Query(200, ge=1, le=1000),
+                                minimum_similarity: float | None = Query(default=None, ge=0, le=1),
+                                snapshot: str | None = None, cursor: str | None = None,
+                                loaded_before: int = Query(0, ge=0)):
+        try:
+            return services.results.duplicate_folder_groups(
+                scope_type, scope_id, limit=limit, minimum_similarity=minimum_similarity,
+                snapshot=snapshot, cursor=cursor, loaded_before=loaded_before)
+        except BaseException as exc:
+            raise _translate_error(exc) from exc
+
+    @app.get("/api/v1/duplicate-folder-groups/{group_key}/items")
+    def duplicate_folder_group_items(group_key: str,
+                                     scope_type: str = Query(pattern="^(project|batch)$"),
+                                     scope_id: int = Query(gt=0),
+                                     limit: int = Query(1000, ge=1, le=1000),
+                                     minimum_similarity: float | None = Query(default=None, ge=0, le=1),
+                                     snapshot: str | None = None, cursor: str | None = None,
+                                     loaded_before: int = Query(0, ge=0)):
+        try:
+            return services.results.duplicate_folder_items(
+                scope_type, scope_id, group_key, limit=limit,
+                minimum_similarity=minimum_similarity, snapshot=snapshot,
+                cursor=cursor, loaded_before=loaded_before)
+        except BaseException as exc:
+            raise _translate_error(exc) from exc
+
+    @app.post("/api/v1/duplicate-folder-groups/resolve")
+    def resolve_duplicate_folder_groups(body: FolderGroupSelectionRequest,
+                                        minimum_similarity: float | None = Query(default=None, ge=0, le=1)):
+        try:
+            ids: set[int] = set()
+            for key in body.group_keys:
+                ids.update(services.results.duplicate_folder_ids(
+                    body.scope_type, body.scope_id, key, minimum_similarity))
+            return {"ids": sorted(ids), "count": len(ids)}
+        except BaseException as exc:
+            raise _translate_error(exc) from exc
 
     @app.get("/api/v1/duplicates/{match_id}")
     def duplicate_detail(match_id: int):
@@ -498,15 +583,14 @@ def create_api_app(services: ApplicationServices | None = None, *, data_root: Pa
         except BaseException as exc:
             raise _translate_error(exc) from exc
 
-    web_root = Path(__file__).resolve().parents[1] / "web"
     app.mount("/assets", StaticFiles(directory=web_root / "assets"), name="assets")
 
     @app.get("/{path:path}", include_in_schema=False)
     def web_app(path: str):
         candidate = (web_root / path).resolve()
-        if path and candidate.is_relative_to(web_root) and candidate.is_file():
+        if path and candidate.is_relative_to(web_root) and candidate.is_file() and candidate.suffix != ".html":
             return FileResponse(candidate)
-        return FileResponse(web_root / "index.html")
+        return HTMLResponse(index_html)
 
     return app
 

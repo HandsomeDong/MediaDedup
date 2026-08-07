@@ -27,6 +27,11 @@ class Database:
     def connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.path, timeout=30, isolation_level=None)
         connection.row_factory = sqlite3.Row
+        connection.create_function(
+            "parent_folder", 1,
+            lambda value: os.path.normpath(str(Path(str(value)).parent)) if value else "",
+            deterministic=True,
+        )
         connection.execute("PRAGMA journal_mode=WAL")
         connection.execute("PRAGMA foreign_keys=ON")
         connection.execute("PRAGMA synchronous=NORMAL")
@@ -261,6 +266,32 @@ class Database:
                 (project_id, *ids))
             return cursor.rowcount
 
+    def remove_exclusions_create_scan(self, project_id: int, exclusion_ids: Iterable[int],
+                                      roots: list[Path]) -> tuple[int, int]:
+        """Atomically remove exclusions and create their durable additive scan."""
+        ids = list(dict.fromkeys(int(value) for value in exclusion_ids))
+        if not ids or not roots:
+            raise ValueError("取消排除扫描缺少排除项或有效路径")
+        roots_json = json.dumps([str(path) for path in roots], ensure_ascii=False)
+        placeholders = ",".join("?" for _ in ids)
+        with self.transaction() as con:
+            removed = con.execute(
+                f"DELETE FROM project_scan_exclusion WHERE project_id=? AND id IN ({placeholders})",
+                (project_id, *ids),
+            ).rowcount
+            if removed != len(ids):
+                raise RuntimeError("排除项发生并发变化，未启动扫描")
+            batch_id = int(con.execute("""INSERT INTO project_incremental_batch
+                (project_id,mode,status,roots_json) VALUES (?,'add','running',?)""",
+                (project_id, roots_json)).lastrowid)
+            job_id = int(con.execute("""INSERT INTO scan_job
+                (mode,status,roots_json,started_at,target_project_id,phase)
+                VALUES ('project_unexclude','running',?,CURRENT_TIMESTAMP,?,'inventory')""",
+                (roots_json, project_id)).lastrowid)
+            con.execute("UPDATE project_incremental_batch SET scan_job_id=? WHERE id=?",
+                        (job_id, batch_id))
+        return batch_id, job_id
+
     def update_project_path(self, project_id: int, path: Path) -> None:
         path = Path(path).expanduser()
         if not path.is_absolute():
@@ -321,6 +352,10 @@ class Database:
             con.execute("DELETE FROM project_delete_media")
             con.execute("INSERT INTO project_delete_media SELECT media_id FROM scan_project_media WHERE project_id=?", (project_id,))
             con.execute("DELETE FROM scan_project WHERE id=?", (project_id,))
+            con.execute("""DELETE FROM duplicate_match WHERE id IN (
+                SELECT d.id FROM duplicate_match d
+                WHERE NOT EXISTS (SELECT 1 FROM project_duplicate_match p WHERE p.duplicate_match_id=d.id)
+                  AND NOT EXISTS (SELECT 1 FROM project_incremental_match b WHERE b.duplicate_match_id=d.id))""")
             con.execute("""DELETE FROM media_item WHERE id IN (SELECT media_id FROM project_delete_media)
                            AND NOT EXISTS (SELECT 1 FROM scan_project_media pm WHERE pm.media_id=media_item.id)""")
             con.execute("DROP TABLE project_delete_media")
@@ -331,6 +366,14 @@ class Database:
                            VALUES (?,?,?,1) ON CONFLICT(project_id,media_id) DO UPDATE SET
                            last_seen_job_id=excluded.last_seen_job_id,is_available=1,last_seen_at=CURRENT_TIMESTAMP""",
                         (project_id, media_id, job_id))
+
+    def project_has_media(self, project_id: int, media_id: int) -> bool:
+        """Return whether a media row was already associated with this project."""
+        with self.connect() as con:
+            return con.execute(
+                "SELECT 1 FROM scan_project_media WHERE project_id=? AND media_id=? LIMIT 1",
+                (project_id, media_id),
+            ).fetchone() is not None
 
     def finalize_project_inventory(self, project_id: int, job_id: int) -> None:
         with self.transaction() as con:
@@ -524,7 +567,10 @@ class Database:
                 (job_id, media_id, str(path), stage, type(exc).__name__, str(exc)[:2000]),
             )
 
-    def save_match(self, match: MatchResult) -> int | None:
+    def save_match(self, match: MatchResult, *, project_id: int | None = None,
+                   source_job_id: int | None = None, source_kind: str | None = None,
+                   batch_id: int | None = None, source_media_id: int | None = None,
+                   project_media_id: int | None = None) -> int | None:
         left, right = sorted((match.left_id, match.right_id))
         with self.transaction() as con:
             ignored = con.execute("SELECT 1 FROM ignore_pair WHERE left_media_id=? AND right_media_id=?", (left, right)).fetchone()
@@ -552,8 +598,26 @@ class Database:
                  match.local_inlier_count, match.local_inlier_ratio, match.overlap_ratio,
                  match.recommendation_media_id, match.recommendation_reason),
             )
-            return int(con.execute("SELECT id FROM duplicate_match WHERE left_media_id=? AND right_media_id=?",
-                                   (left, right)).fetchone()[0])
+            match_id = int(con.execute(
+                "SELECT id FROM duplicate_match WHERE left_media_id=? AND right_media_id=?",
+                (left, right)).fetchone()[0])
+            if project_id is not None:
+                if source_kind not in {"project_full", "project_add", "project_unexclude"}:
+                    raise ValueError("项目重复结果缺少有效的扫描来源")
+                con.execute("""INSERT INTO project_duplicate_match
+                    (project_id,duplicate_match_id,source_job_id,source_kind)
+                    VALUES (?,?,?,?) ON CONFLICT(project_id,duplicate_match_id) DO UPDATE SET
+                    source_job_id=excluded.source_job_id,source_kind=excluded.source_kind,
+                    updated_at=CURRENT_TIMESTAMP""",
+                    (project_id, match_id, source_job_id, source_kind))
+            if batch_id is not None:
+                if source_media_id is None or project_media_id is None:
+                    raise ValueError("增量批次重复结果缺少媒体归属")
+                con.execute("""INSERT OR IGNORE INTO project_incremental_match
+                    (batch_id,duplicate_match_id,source_media_id,project_media_id)
+                    VALUES (?,?,?,?)""",
+                    (batch_id, match_id, source_media_id, project_media_id))
+            return match_id
 
     def save_media_quality(self, media_id: int, **values: Any) -> None:
         allowed = {"sharpness", "compression_score", "black_border_ratio", "watermark_score", "has_audio", "reencode_score", "is_corrupt"}
@@ -641,6 +705,156 @@ class Database:
                 JOIN media_item l ON l.id=d.left_media_id JOIN media_item r ON r.id=d.right_media_id
                 WHERE d.similarity_level='exact' OR d.similarity>=?
                 ORDER BY d.updated_at DESC,d.id DESC LIMIT ?""", (minimum_similarity, limit)))
+
+    @staticmethod
+    def _duplicate_scope_join(scope_type: str) -> str:
+        if scope_type == "project":
+            return "JOIN project_duplicate_match scope ON scope.duplicate_match_id=d.id AND scope.project_id=?"
+        if scope_type == "batch":
+            return "JOIN project_incremental_match scope ON scope.duplicate_match_id=d.id AND scope.batch_id=?"
+        raise ValueError("重复结果范围必须是 project 或 batch")
+
+    def list_duplicate_scopes(self, minimum_similarity: float = 0.0) -> dict[str, list[sqlite3.Row]]:
+        with self.connect() as con:
+            projects = list(con.execute("""SELECT p.id,p.name,p.path,
+                COUNT(CASE WHEN d.similarity_level='exact' OR d.similarity>=? THEN 1 END) total_count,
+                MAX(d.updated_at) newest_at
+                FROM scan_project p
+                LEFT JOIN project_duplicate_match s ON s.project_id=p.id
+                LEFT JOIN duplicate_match d ON d.id=s.duplicate_match_id
+                GROUP BY p.id ORDER BY p.name COLLATE NOCASE""", (minimum_similarity,)))
+            batches = list(con.execute("""SELECT b.id,b.project_id,b.status,b.created_at,b.completed_at,
+                p.name project_name,
+                COUNT(CASE WHEN d.similarity_level='exact' OR d.similarity>=? THEN 1 END) total_count,
+                MAX(d.updated_at) newest_at
+                FROM project_incremental_batch b JOIN scan_project p ON p.id=b.project_id
+                LEFT JOIN project_incremental_match s ON s.batch_id=b.id
+                LEFT JOIN duplicate_match d ON d.id=s.duplicate_match_id
+                WHERE b.mode='compare' GROUP BY b.id ORDER BY b.id DESC""", (minimum_similarity,)))
+        return {"projects": projects, "batches": batches}
+
+    def scoped_match_page(self, scope_type: str, scope_id: int, minimum_similarity: float,
+                          limit: int, snapshot: str | None = None,
+                          cursor: tuple[str, int] | None = None) -> tuple[list[sqlite3.Row], int, str]:
+        join = self._duplicate_scope_join(scope_type)
+        limit = max(1, min(int(limit), 1000))
+        with self.connect() as con:
+            snapshot = snapshot or str(con.execute(
+                "SELECT strftime('%Y-%m-%d %H:%M:%f','now')").fetchone()[0])
+            base = f"""FROM duplicate_match d {join}
+                JOIN media_item l ON l.id=d.left_media_id
+                JOIN media_item r ON r.id=d.right_media_id
+                WHERE d.updated_at<=? AND (d.similarity_level='exact' OR d.similarity>=?)"""
+            params: list[Any] = [scope_id, snapshot, minimum_similarity]
+            total = int(con.execute("SELECT COUNT(*) " + base, params).fetchone()[0])
+            cursor_sql = ""
+            if cursor is not None:
+                cursor_sql = " AND (d.updated_at<? OR (d.updated_at=? AND d.id<?))"
+                params.extend((cursor[0], cursor[0], cursor[1]))
+            rows = list(con.execute("""SELECT d.*,l.path left_path,l.file_size left_size,
+                l.width left_width,l.height left_height,l.duration_ms left_duration,
+                r.path right_path,r.file_size right_size,r.width right_width,
+                r.height right_height,r.duration_ms right_duration """ + base + cursor_sql +
+                " ORDER BY d.updated_at DESC,d.id DESC LIMIT ?", (*params, limit)))
+        return rows, total, snapshot
+
+    def scoped_folder_group_page(self, scope_type: str, scope_id: int, minimum_similarity: float,
+                                 limit: int, snapshot: str | None = None,
+                                 cursor: tuple[str, str, str] | None = None
+                                 ) -> tuple[list[sqlite3.Row], int, str]:
+        join = self._duplicate_scope_join(scope_type)
+        limit = max(1, min(int(limit), 1000))
+        with self.connect() as con:
+            snapshot = snapshot or str(con.execute(
+                "SELECT strftime('%Y-%m-%d %H:%M:%f','now')").fetchone()[0])
+            scoped = f"""SELECT d.id,d.similarity,d.similarity_level,d.updated_at,
+                parent_folder(l.path) raw_left,parent_folder(r.path) raw_right
+                FROM duplicate_match d {join}
+                JOIN media_item l ON l.id=d.left_media_id
+                JOIN media_item r ON r.id=d.right_media_id
+                WHERE d.updated_at<=? AND (d.similarity_level='exact' OR d.similarity>=?)"""
+            canonical = """SELECT *,CASE WHEN raw_left<=raw_right THEN raw_left ELSE raw_right END left_folder,
+                CASE WHEN raw_left<=raw_right THEN raw_right ELSE raw_left END right_folder FROM scoped"""
+            grouped = """SELECT left_folder,right_folder,COUNT(*) item_count,MAX(similarity) highest_similarity,
+                MAX(updated_at) newest_at,GROUP_CONCAT(DISTINCT similarity_level) levels
+                FROM canonical GROUP BY left_folder,right_folder"""
+            params: list[Any] = [scope_id, snapshot, minimum_similarity]
+            ctes = f"WITH scoped AS ({scoped}),canonical AS ({canonical}),groups AS ({grouped}) "
+            total = int(con.execute(ctes + "SELECT COUNT(*) FROM groups", params).fetchone()[0])
+            cursor_sql = ""
+            if cursor is not None:
+                cursor_sql = """ WHERE newest_at<? OR (newest_at=? AND
+                    (left_folder>? OR (left_folder=? AND right_folder>?)))"""
+                params.extend((cursor[0], cursor[0], cursor[1], cursor[1], cursor[2]))
+            rows = list(con.execute(ctes + "SELECT * FROM groups" + cursor_sql +
+                                    " ORDER BY newest_at DESC,left_folder,right_folder LIMIT ?",
+                                    (*params, limit)))
+        return rows, total, snapshot
+
+    def scoped_folder_match_ids(self, scope_type: str, scope_id: int,
+                                minimum_similarity: float, left_folder: str,
+                                right_folder: str) -> list[int]:
+        join = self._duplicate_scope_join(scope_type)
+        with self.connect() as con:
+            rows = con.execute(f"""SELECT d.id FROM duplicate_match d {join}
+                JOIN media_item l ON l.id=d.left_media_id JOIN media_item r ON r.id=d.right_media_id
+                WHERE (d.similarity_level='exact' OR d.similarity>=?) AND
+                ((parent_folder(l.path)=? AND parent_folder(r.path)=?) OR
+                 (parent_folder(l.path)=? AND parent_folder(r.path)=?))
+                ORDER BY d.updated_at DESC,d.id DESC""",
+                (scope_id, minimum_similarity, left_folder, right_folder,
+                 right_folder, left_folder)).fetchall()
+        return [int(row[0]) for row in rows]
+
+    def scoped_folder_match_page(self, scope_type: str, scope_id: int,
+                                 minimum_similarity: float, left_folder: str,
+                                 right_folder: str, limit: int,
+                                 snapshot: str | None = None,
+                                 cursor: tuple[str, int] | None = None
+                                 ) -> tuple[list[sqlite3.Row], int, str]:
+        join = self._duplicate_scope_join(scope_type)
+        limit = max(1, min(int(limit), 1000))
+        with self.connect() as con:
+            snapshot = snapshot or str(con.execute(
+                "SELECT strftime('%Y-%m-%d %H:%M:%f','now')").fetchone()[0])
+            base = f"""FROM duplicate_match d {join}
+                JOIN media_item l ON l.id=d.left_media_id
+                JOIN media_item r ON r.id=d.right_media_id
+                WHERE d.updated_at<=? AND (d.similarity_level='exact' OR d.similarity>=?) AND
+                ((parent_folder(l.path)=? AND parent_folder(r.path)=?) OR
+                 (parent_folder(l.path)=? AND parent_folder(r.path)=?))"""
+            params: list[Any] = [scope_id, snapshot, minimum_similarity, left_folder,
+                                 right_folder, right_folder, left_folder]
+            total = int(con.execute("SELECT COUNT(*) " + base, params).fetchone()[0])
+            cursor_sql = ""
+            if cursor is not None:
+                cursor_sql = " AND (d.updated_at<? OR (d.updated_at=? AND d.id<?))"
+                params.extend((cursor[0], cursor[0], cursor[1]))
+            rows = list(con.execute("""SELECT d.*,l.path left_path,l.file_size left_size,
+                l.width left_width,l.height left_height,l.duration_ms left_duration,
+                r.path right_path,r.file_size right_size,r.width right_width,
+                r.height right_height,r.duration_ms right_duration """ + base + cursor_sql +
+                " ORDER BY d.updated_at DESC,d.id DESC LIMIT ?", (*params, limit)))
+        return rows, total, snapshot
+
+    def clear_duplicate_scope(self, scope_type: str, scope_id: int) -> tuple[int, int]:
+        with self.transaction() as con:
+            if scope_type == "project":
+                cursor = con.execute("DELETE FROM project_duplicate_match WHERE project_id=?", (scope_id,))
+            elif scope_type == "batch":
+                cursor = con.execute("DELETE FROM project_incremental_match WHERE batch_id=?", (scope_id,))
+                con.execute("UPDATE project_incremental_batch SET duplicate_count=0 WHERE id=?", (scope_id,))
+            else:
+                raise ValueError("重复结果范围必须是 project 或 batch")
+            unlinked = int(cursor.rowcount)
+            orphaned = int(con.execute("""SELECT COUNT(*) FROM duplicate_match d
+                WHERE NOT EXISTS (SELECT 1 FROM project_duplicate_match p WHERE p.duplicate_match_id=d.id)
+                  AND NOT EXISTS (SELECT 1 FROM project_incremental_match b WHERE b.duplicate_match_id=d.id)""").fetchone()[0])
+            con.execute("""DELETE FROM duplicate_match WHERE id IN (
+                SELECT d.id FROM duplicate_match d
+                WHERE NOT EXISTS (SELECT 1 FROM project_duplicate_match p WHERE p.duplicate_match_id=d.id)
+                  AND NOT EXISTS (SELECT 1 FROM project_incremental_match b WHERE b.duplicate_match_id=d.id))""")
+        return unlinked, orphaned
 
     def delete_scan_error(self, error_id: int) -> bool:
         with self.transaction() as con:

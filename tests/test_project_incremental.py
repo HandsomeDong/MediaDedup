@@ -48,6 +48,9 @@ def test_project_relative_incremental_only_records_target_project(database, conf
     assert all(second_root not in Path(row["project_path"]).parents for row in rows)
     batch = database.list_incremental_batches(first_id)[0]
     assert batch["id"] == batch_id and batch["status"] == "completed" and batch["duplicate_count"] >= 1
+    scopes = database.list_duplicate_scopes(config.matching.display_similarity_threshold)
+    compare_scope = next(row for row in scopes["batches"] if int(row["id"]) == batch_id)
+    assert int(compare_scope["total_count"]) >= 1
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="FFmpeg unavailable")
@@ -76,7 +79,8 @@ def test_add_paths_to_project_is_additive_and_rejects_outside(database, config, 
     added = nested / "新增.png"; shutil.copyfile(source_image, added)
     nested_two = project_root / "第二个新增文件夹"; nested_two.mkdir()
     added_two = nested_two / "新增二.png"; shutil.copyfile(source_image, added_two)
-    batch_id = scanner.add_paths_to_project(project_id, [nested, nested_two])
+    first_batch_id = scanner.add_paths_to_project(project_id, [nested])
+    batch_id = scanner.add_paths_to_project(project_id, [nested_two])
     project = database.get_project(project_id)
     assert project["total_count"] == 3
     with database.connect() as con:
@@ -85,6 +89,13 @@ def test_add_paths_to_project_is_additive_and_rejects_outside(database, config, 
     assert {Path(row["path"]) for row in rows} == {original, added, added_two}
     assert all(row["is_available"] == 1 for row in rows)
     assert database.list_incremental_batches(project_id)[0]["id"] == batch_id
+    with database.connect() as con:
+        assert con.execute("SELECT COUNT(*) FROM image_feature").fetchone()[0] == 3
+        assert con.execute("""SELECT COUNT(*) FROM project_incremental_match
+            WHERE batch_id IN (?,?)""", (first_batch_id, batch_id)).fetchone()[0] == 0
+    scopes = database.list_duplicate_scopes(config.matching.display_similarity_threshold)
+    project_scope = next(row for row in scopes["projects"] if int(row["id"]) == project_id)
+    assert int(project_scope["total_count"]) >= 1
     outside = tmp_path / "项目外.png"; shutil.copyfile(source_image, outside)
     before = len(database.list_incremental_batches(project_id))
     with database.connect() as con:
@@ -109,6 +120,23 @@ def test_add_paths_rejects_offline_project(database, config, tmp_path: Path) -> 
         ScanService(database, config).add_paths_to_project(project_id, [root / "不存在.jpg"])
 
 
+def test_project_add_rechecks_globally_known_files_for_project_scope(
+        database, config, source_image: Path, tmp_path: Path) -> None:
+    root = tmp_path / "已有特征后建项目"; root.mkdir()
+    left = root / "左.png"; right = root / "右.png"
+    shutil.copyfile(source_image, left); shutil.copyfile(source_image, right)
+    scanner = ScanService(database, config)
+    scanner.incremental_scan([left, right])
+    database.clear_matches()  # Simulate removing old unscoped result rows before upgrade.
+    project_id = database.create_project("已有特征项目", root)
+
+    scanner.add_paths_to_project(project_id, [root])
+
+    scopes = database.list_duplicate_scopes(config.matching.display_similarity_threshold)
+    project_scope = next(row for row in scopes["projects"] if int(row["id"]) == project_id)
+    assert int(project_scope["total_count"]) >= 1
+
+
 def test_interrupted_project_add_job_resumes_with_additive_semantics(database, config, tmp_path: Path,
                                                                      monkeypatch) -> None:
     root = tmp_path / "恢复追加"; root.mkdir()
@@ -122,3 +150,44 @@ def test_interrupted_project_add_job_resumes_with_additive_semantics(database, c
                             roots=roots, target=target_project_id, add=add_project_id, batch=batch_id) or 88)
     assert scanner.resume_job(job_id) == 88
     assert captured["target"] == project_id and captured["add"] == project_id and captured["batch"] == batch_id
+
+
+def test_cancel_nested_exclusions_scans_effective_parent_once(database, config, tmp_path: Path,
+                                                               monkeypatch) -> None:
+    root = tmp_path / "取消排除 项目"; parent = root / "父目录"; child = parent / "子目录"
+    child.mkdir(parents=True)
+    project_id = database.create_project("取消排除", root)
+    parent_id = database.add_project_exclusion(project_id, Path("父目录"), "folder")
+    child_id = database.add_project_exclusion(project_id, Path("父目录/子目录"), "folder")
+    scanner = ScanService(database, config); captured = {}
+    monkeypatch.setattr(
+        scanner, "scan",
+        lambda roots, mode, *args, **kwargs: captured.update(roots=list(roots), mode=mode, kwargs=kwargs) or 77,
+    )
+
+    batch_id = scanner.remove_exclusions_and_scan(project_id, [parent_id, child_id])
+
+    assert batch_id > 0
+    assert captured["roots"] == [parent.resolve()]
+    assert captured["mode"] == "project_unexclude"
+    assert captured["kwargs"]["existing_job_id"] > 0
+    with database.connect() as con:
+        durable = con.execute("""SELECT b.scan_job_id,j.mode FROM project_incremental_batch b
+            JOIN scan_job j ON j.id=b.scan_job_id WHERE b.id=?""", (batch_id,)).fetchone()
+    assert int(durable["scan_job_id"]) == captured["kwargs"]["existing_job_id"]
+    assert durable["mode"] == "project_unexclude"
+    assert database.list_project_exclusions(project_id) == []
+
+
+def test_cancel_exclusion_offline_keeps_rule(database, config, tmp_path: Path) -> None:
+    root = tmp_path / "离线排除"; excluded = root / "仍保留"
+    excluded.mkdir(parents=True)
+    project_id = database.create_project("离线取消排除", root)
+    exclusion_id = database.add_project_exclusion(project_id, Path("仍保留"), "folder")
+    shutil.rmtree(root)
+
+    with pytest.raises(FileNotFoundError, match="项目路径不存在"):
+        ScanService(database, config).remove_exclusions_and_scan(project_id, [exclusion_id])
+
+    rows = database.list_project_exclusions(project_id)
+    assert [int(row["id"]) for row in rows] == [exclusion_id]

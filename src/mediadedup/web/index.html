@@ -5,12 +5,13 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="color-scheme" content="dark">
   <title>MediaDedup</title>
-  <link rel="stylesheet" href="/assets/app.css?v=20260806-linux-permanent-delete-v4">
+  <link rel="icon" type="image/png" href="/assets/app-icon.png">
+  <link rel="stylesheet" href="/assets/app.css?v=__ASSET_VERSION__">
 </head>
 <body>
   <div class="shell">
     <aside>
-      <div class="brand"><span class="mark">M</span><div><b>MediaDedup</b><small>本地媒体智能查重</small></div></div>
+      <div class="brand"><img class="mark" src="/assets/app-icon.png" alt="MediaDedup 图标"><div><b>MediaDedup</b><small>本地媒体智能查重</small></div></div>
       <nav id="nav">
         <button data-page="dashboard" class="active">仪表盘</button>
         <button data-page="projects">扫描项目</button>
@@ -33,6 +34,6 @@
   <dialog id="project-dialog" class="compare-dialog project-dialog"><div id="project-dialog-content"></div></dialog>
   <dialog id="incremental-picker-dialog" class="compare-dialog project-dialog"><div id="incremental-picker-content"></div></dialog>
   <dialog id="project-action-picker-dialog" class="compare-dialog project-dialog"><div id="project-action-picker-content"></div></dialog>
-  <script src="/assets/app.js?v=20260806-linux-permanent-delete-v4"></script>
+  <script src="/assets/app.js?v=__ASSET_VERSION__"></script>
 </body>
 </html>
