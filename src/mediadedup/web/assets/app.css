@@ -43,5 +43,8 @@ body[data-page="duplicates"] header{margin-bottom:14px}
 .duplicate-list-panel .view-switch button{padding:5px 8px;font-size:11px}
 .duplicate-load-status{padding:5px 8px}
 .duplicate-inspector-panel>.panel-head{margin-bottom:7px}
-.duplicate-inspector .preview-media{height:clamp(125px,18vh,190px)}
+.duplicate-inspector .preview-media{height:clamp(105px,14dvh,150px)}
+}
+@media(min-width:901px) and (max-height:720px){
+.duplicate-inspector .preview-media{height:105px}
 }

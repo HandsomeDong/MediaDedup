@@ -155,6 +155,7 @@ def test_web_live_updates_use_sse_without_periodic_full_page_repaint() -> None:
     assert "document.body.dataset.page = targetPage" in script
     assert 'body[data-page="duplicates"] main' in stylesheet
     assert "grid-template-rows:minmax(285px,52fr) minmax(225px,48fr)" in stylesheet
+    assert "height:clamp(105px,14dvh,150px)" in stylesheet
 
 
     assert "app.css?v=" in index and "app.js?v=" in index
