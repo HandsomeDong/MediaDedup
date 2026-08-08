@@ -28,10 +28,13 @@ class QuarantineService:
     def quarantine(self, source: Path, media_id: int | None = None) -> int:
         source = Path(source)
         if not source.is_file():
-            raise FileNotFoundError(source)
-        self.directory.mkdir(parents=True, exist_ok=True)
-        target = collision_safe_path(self.directory, source.name)
+            error = FileNotFoundError(source)
+            self.db.record_audit("quarantine", source, None, False, error)
+            raise error
+        target = self.directory / source.name
         try:
+            self.directory.mkdir(parents=True, exist_ok=True)
+            target = collision_safe_path(self.directory, source.name)
             shutil.move(str(source), str(target))
             with self.db.transaction() as con:
                 cursor = con.execute("""INSERT INTO quarantine_item(media_id,original_path,quarantine_path,status)
@@ -48,7 +51,7 @@ class QuarantineService:
                     shutil.move(str(target), str(source))
                 except OSError:
                     pass
-            self.db.record_audit("quarantine", source, target, False, str(exc))
+            self.db.record_audit("quarantine", source, target, False, exc)
             raise
 
     def restore(self, item_id: int) -> Path:
@@ -57,14 +60,17 @@ class QuarantineService:
             raise ValueError("隔离记录不存在或已经恢复")
         source = Path(row["quarantine_path"])
         if not source.is_file():
+            error = FileNotFoundError(source)
             with self.db.transaction() as con:
                 con.execute("UPDATE quarantine_item SET status='missing',note='隔离文件缺失' WHERE id=?", (item_id,))
-            self.db.record_audit("restore", source, Path(row["original_path"]), False, "隔离文件缺失", item_id)
-            raise FileNotFoundError(source)
-        original = Path(row["original_path"])
-        original.parent.mkdir(parents=True, exist_ok=True)
-        target = collision_safe_path(original.parent, original.name)
+            self.db.record_audit("restore", source, Path(row["original_path"]), False, error, item_id)
+            raise error
+        original = (self.db.resolve_media_path(int(row["media_id"]))
+                    if row["media_id"] is not None else Path(row["original_path"]))
+        target = original
         try:
+            original.parent.mkdir(parents=True, exist_ok=True)
+            target = collision_safe_path(original.parent, original.name)
             shutil.move(str(source), str(target))
             with self.db.transaction() as con:
                 con.execute("""UPDATE quarantine_item SET status='restored',restored_at=CURRENT_TIMESTAMP,note=? WHERE id=?""",
@@ -75,5 +81,5 @@ class QuarantineService:
             self.db.record_audit("restore", source, target, True, quarantine_item_id=item_id)
             return target
         except Exception as exc:
-            self.db.record_audit("restore", source, target, False, str(exc), item_id)
+            self.db.record_audit("restore", source, target, False, exc, item_id)
             raise

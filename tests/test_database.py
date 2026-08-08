@@ -14,7 +14,7 @@ def test_migration_creates_required_tables_and_wal(database) -> None:
                 "ignore_pair", "scan_error", "root_directory", "app_setting", "scan_project", "scan_project_media",
                 "media_quality", "quarantine_item", "file_audit_log", "project_incremental_batch",
                 "project_incremental_item", "project_incremental_match", "project_scan_exclusion",
-                "scan_job_item", "project_duplicate_match"}
+                "scan_job_item", "project_duplicate_match", "error_event"}
     with database.connect() as con:
         tables = {row[0] for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert required <= tables
@@ -28,6 +28,8 @@ def test_migration_creates_required_tables_and_wal(database) -> None:
         job_columns = {row[1] for row in con.execute("PRAGMA table_info(scan_job)")}
         assert {"storage_state", "wait_started_at", "next_retry_at", "retry_count",
                 "last_storage_error", "heartbeat_at"} <= job_columns
+        member_columns = {row[1] for row in con.execute("PRAGMA table_info(scan_project_media)")}
+        assert {"relative_path", "normalized_relative_path"} <= member_columns
     database.migrate()  # migrations are repeatable, not destructive
 
 
@@ -122,6 +124,87 @@ def test_project_create_relocate_and_delete_never_deletes_files(database, tmp_pa
     assert media.read_bytes() == b"keep"
 
 
+def test_deleting_last_project_prunes_historical_unowned_media(database, tmp_path: Path) -> None:
+    project_root = tmp_path / "project"; project_root.mkdir()
+    project_id = database.create_project("last", project_root)
+    orphan = tmp_path / "old-standalone.jpg"; orphan.write_bytes(b"old")
+    stat = orphan.stat()
+    root_id = database.upsert_root(tmp_path, normalize_path(tmp_path), "volume")
+    database.upsert_media(root_id, InventoryItem(
+        orphan, normalize_path(orphan), ".jpg", MediaType.IMAGE,
+        stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
+    database.delete_project(project_id)
+    with database.connect() as con:
+        assert con.execute("SELECT COUNT(*) FROM media_item").fetchone()[0] == 0
+    assert orphan.read_bytes() == b"old"
+
+
+def test_deleting_one_project_preserves_other_project_media(database, tmp_path: Path) -> None:
+    first = tmp_path / "first"; second = tmp_path / "second"
+    first.mkdir(); second.mkdir()
+    first_id = database.create_project("first", first)
+    second_id = database.create_project("second", second)
+    path = second / "keep.jpg"; path.write_bytes(b"keep")
+    stat = path.stat()
+    media_id, _ = database.upsert_media(
+        int(database.get_project(second_id)["root_id"]),
+        InventoryItem(path, normalize_path(path), ".jpg", MediaType.IMAGE,
+                      stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
+    job_id = database.create_job("project_full", [second], second_id)
+    database.link_project_media(second_id, media_id, job_id, path)
+    database.update_job(job_id, "completed")
+    database.delete_project(first_id)
+    assert database.resolve_media_path(media_id, second_id) == path
+
+
+def test_project_relocation_keeps_relative_membership_and_media_id(database, tmp_path: Path) -> None:
+    old_root = tmp_path / "old"; old_root.mkdir()
+    nested = old_root / "album"; nested.mkdir()
+    old_path = nested / "photo.jpg"; old_path.write_bytes(b"image")
+    project_id = database.create_project("movable", old_root)
+    job_id = database.create_job("project_full", [old_root], project_id)
+    stat = old_path.stat()
+    item = InventoryItem(old_path, normalize_path(old_path), ".jpg", MediaType.IMAGE,
+                         stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    root_id = int(database.get_project(project_id)["root_id"])
+    media_id, _ = database.upsert_media(root_id, item)
+    database.link_project_media(project_id, media_id, job_id, old_path)
+    database.update_job(job_id, "completed")
+
+    new_root = tmp_path / "new"
+    old_root.rename(new_root)
+    database.update_project_path(project_id, new_root)
+    new_path = new_root / "album" / "photo.jpg"
+    assert database.resolve_media_path(media_id, project_id) == new_path
+    assert database.project_media_id_for_path(project_id, new_path) == media_id
+    with database.connect() as con:
+        member = con.execute("SELECT relative_path,normalized_relative_path FROM scan_project_media").fetchone()
+        assert Path(member["relative_path"]) == Path("album/photo.jpg")
+        assert con.execute("SELECT path FROM media_item WHERE id=?", (media_id,)).fetchone()[0] == str(old_path)
+
+
+def test_project_relocation_is_blocked_while_job_is_resumable(database, tmp_path: Path) -> None:
+    root = tmp_path / "root"; root.mkdir()
+    destination = tmp_path / "destination"; destination.mkdir()
+    project_id = database.create_project("busy", root)
+    job_id = database.create_job("project_full", [root], project_id)
+    database.update_job(job_id, "paused")
+    with pytest.raises(RuntimeError):
+        database.update_project_path(project_id, destination)
+    assert database.get_project(project_id)["path"] == str(root)
+
+
+def test_unified_error_events_include_file_audit_failures(database, tmp_path: Path) -> None:
+    source = tmp_path / "missing.jpg"
+    database.record_audit("recycle", source, None, False, "access denied")
+    rows = database.list_error_events(category="file_operation")
+    assert len(rows) == 1
+    assert rows[0]["operation"] == "recycle"
+    assert rows[0]["message"] == "access denied"
+    assert database.set_error_resolved(int(rows[0]["id"]))
+    assert database.clear_resolved_error_events() == 1
+
+
 def test_project_rename_changes_only_name_and_rejects_duplicates(database, tmp_path: Path) -> None:
     first = tmp_path / "项目甲"; second = tmp_path / "项目乙"
     first.mkdir(); second.mkdir()
@@ -189,8 +272,12 @@ def test_matches_are_newest_first_and_filter_by_similarity(database, tmp_path: P
 
 
 def test_scan_errors_can_be_deleted_individually_or_all(database, tmp_path: Path) -> None:
-    database.record_error(None, None, tmp_path / "一.jpg", "feature", ValueError("one"))
-    database.record_error(None, None, tmp_path / "二.jpg", "feature", ValueError("two"))
+    with database.transaction() as con:
+        con.executemany("""INSERT INTO scan_error(path,stage,error_type,message)
+            VALUES (?,'feature','ValueError',?)""", [
+                (str(tmp_path / "一.jpg"), "one"),
+                (str(tmp_path / "二.jpg"), "two"),
+            ])
     with database.connect() as con:
         ids = [row[0] for row in con.execute("SELECT id FROM scan_error ORDER BY id")]
     assert database.delete_scan_error(ids[0])

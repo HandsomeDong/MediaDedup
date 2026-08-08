@@ -13,6 +13,18 @@ from mediadedup.platform import get_file_identity, normalize_path
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".heic", ".avif"}
 ANIMATED_EXTENSIONS = {".gif", ".apng"}
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov", ".wmv", ".webm", ".m4v", ".ts", ".mts", ".flv"}
+SQLITE_INTEGER_MIN = -(2 ** 63)
+SQLITE_INTEGER_MAX = 2 ** 63 - 1
+
+
+def sqlite_integer(value: int) -> int:
+    """Keep external filesystem integers bindable by SQLite.
+
+    Some NAS/filesystem combinations expose timestamps outside SQLite's signed
+    64-bit range.  Saturation is stable across rescans and preferable to
+    aborting an otherwise healthy inventory.
+    """
+    return max(SQLITE_INTEGER_MIN, min(SQLITE_INTEGER_MAX, int(value)))
 
 
 def _is_system_trash_directory(name: str) -> bool:
@@ -39,7 +51,8 @@ def classify(path: Path) -> MediaType:
     return MediaType.UNSUPPORTED
 
 
-def enumerate_files(inputs: Iterable[Path], excluded: Iterable[Path] = (), follow_symlinks: bool = False) -> Iterator[Path]:
+def enumerate_files(inputs: Iterable[Path], excluded: Iterable[Path] = (), follow_symlinks: bool = False,
+                    on_error: Callable[[OSError], None] | None = None) -> Iterator[Path]:
     excluded_paths = tuple(Path(path) for path in excluded)
     for entry in inputs:
         entry = Path(entry)
@@ -50,7 +63,9 @@ def enumerate_files(inputs: Iterable[Path], excluded: Iterable[Path] = (), follo
         if not entry.is_dir():
             continue
         def raise_walk_error(error: OSError) -> None:
-            raise error
+            if on_error is None:
+                raise error
+            on_error(error)
 
         for directory, dirs, files in os.walk(entry, followlinks=follow_symlinks, onerror=raise_walk_error):
             current = Path(directory)
@@ -72,8 +87,9 @@ def inspect_file(path: Path) -> InventoryItem:
     try:
         stat = path.stat()
         volume, identity = get_file_identity(path)
-        item = InventoryItem(path, normalized, path.suffix.casefold(), media_type, stat.st_size,
-                             stat.st_mtime_ns, stat.st_ctime_ns, volume, identity)
+        item = InventoryItem(path, normalized, path.suffix.casefold(), media_type,
+                             sqlite_integer(stat.st_size), sqlite_integer(stat.st_mtime_ns),
+                             sqlite_integer(stat.st_ctime_ns), volume, identity)
         if media_type in {MediaType.IMAGE, MediaType.ANIMATED}:
             with Image.open(path) as image:
                 item.width, item.height = image.size

@@ -4,6 +4,7 @@ import logging
 import json
 import threading
 import time
+import traceback
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Callable, Iterable
@@ -18,7 +19,7 @@ from mediadedup.features.video import VideoFeatures, extract_video_features
 from mediadedup.matching import ImageMatcher, VideoMatcher
 from mediadedup.models import InventoryItem, MediaType, ScanControl
 from mediadedup.platform import get_file_identity, normalize_path
-from mediadedup.services.inventory import enumerate_files, inspect_file
+from mediadedup.services.inventory import classify, enumerate_files, inspect_file
 from mediadedup.infrastructure.storage_health import StorageHealthService
 
 log = logging.getLogger("mediadedup.scanner")
@@ -83,6 +84,9 @@ class ScanService:
         self.storage_health = storage_health or StorageHealthService(config.storage.probe_timeout_seconds)
         self._active_storage_root: Path | None = None
         self._active_storage_roots: list[Path] = []
+        self._inventory_done = 0
+        self._inventory_total = 0
+        self._inventory_path: Path | None = None
 
     def _wait_for_storage(self, root: Path, job_id: int, project_id: int | None = None) -> None:
         started = time.monotonic()
@@ -178,14 +182,29 @@ class ScanService:
             root_ids[normalize_path(root)] = root_id
             self.db.update_root_health(root_id, StorageState.AVAILABLE.value)
         exclusions = [self.config.thumbnail.cache_dir, self.config.quarantine.directory, *excluded_paths]
+        def enumeration_error(exc: OSError) -> None:
+            failed_path = Path(exc.filename) if exc.filename else None
+            if failed_path is not None and any(
+                    normalize_path(failed_path) == normalize_path(root) for root in roots):
+                raise exc
+            self.db.record_error_event(
+                "scan", "enumerate_directory", exc, stage="inventory",
+                project_id=project_id or add_project_id, job_id=job_id,
+                path=failed_path, retryable=True)
+
         while True:
             try:
-                files = list(enumerate_files(inputs, exclusions, self.config.scan.follow_symlinks))
+                files = [path for path in enumerate_files(
+                    inputs, exclusions, self.config.scan.follow_symlinks, enumeration_error)
+                    if classify(path) is not MediaType.UNSUPPORTED]
                 break
             except OSError:
                 for root in roots:
                     self._wait_for_storage(root, job_id, project_id)
         self.db.update_job(job_id, "running", total=len(files))
+        self._inventory_done = 0
+        self._inventory_total = len(files)
+        self._inventory_path = None
         inventory_state = "paused" if self.controller.state is ScanControl.PAUSED else "scanning"
         if inventory_state == "paused":
             self.db.update_job(job_id, "paused", total=len(files))
@@ -195,26 +214,39 @@ class ScanService:
         items: list[tuple[int, InventoryItem, bool]] = []
         for index, path in enumerate(files, start=1):
             self.controller.checkpoint()
-            item = inspect_file(path)
-            root = self._root_for(path, roots)
-            media_id, changed = self.db.upsert_media(root_ids[normalize_path(root)], item)
-            link_project_id = project_id if project_id is not None else add_project_id
-            if link_project_id is not None:
-                was_project_member = self.db.project_has_media(link_project_id, media_id)
-                self.db.link_project_media(link_project_id, media_id, job_id)
-                if add_project_id is not None and not was_project_member and item.readable \
-                        and item.media_type is not MediaType.UNSUPPORTED:
-                    # A globally known file can already have a valid feature while not yet
-                    # belonging to this project. It still needs one project-scoped matching
-                    # pass so the result receives the correct project association.
-                    changed = True
-            if target_project_id is not None and add_project_id is None and item.readable and item.media_type is not MediaType.UNSUPPORTED:
-                changed = True  # A scoped comparison must run even if this external file was seen globally before.
-            items.append((media_id, item, changed))
-            if not item.readable:
-                self.db.record_error(job_id, media_id, path, "inventory", ValueError(item.error or "无法读取"))
-                if item.media_type is not MediaType.UNSUPPORTED:
-                    self.db.save_media_quality(media_id, is_corrupt=1)
+            self._inventory_path = path
+            media_id: int | None = None
+            try:
+                item = inspect_file(path)
+                root = self._root_for(path, roots)
+                link_project_id = project_id if project_id is not None else add_project_id
+                existing_media_id = (self.db.project_media_id_for_path(link_project_id, path)
+                                     if link_project_id is not None else None)
+                media_id, changed = self.db.upsert_media(
+                    root_ids[normalize_path(root)], item, existing_media_id)
+                if link_project_id is not None:
+                    was_project_member = self.db.project_has_media(link_project_id, media_id)
+                    self.db.link_project_media(link_project_id, media_id, job_id, path)
+                    if add_project_id is not None and not was_project_member and item.readable \
+                            and item.media_type is not MediaType.UNSUPPORTED:
+                        # A globally known file can already have a valid feature while not yet
+                        # belonging to this project. It still needs one project-scoped matching
+                        # pass so the result receives the correct project association.
+                        changed = True
+                if target_project_id is not None and add_project_id is None and item.readable and item.media_type is not MediaType.UNSUPPORTED:
+                    changed = True  # A scoped comparison must run even if this external file was seen globally before.
+                items.append((media_id, item, changed))
+                if not item.readable:
+                    self.db.record_error(job_id, media_id, path, "inventory",
+                                         ValueError(item.error or "无法读取"), link_project_id)
+                    if item.media_type is not MediaType.UNSUPPORTED:
+                        self.db.save_media_quality(media_id, is_corrupt=1)
+            except (OverflowError, OSError, ValueError) as exc:
+                # A malformed file or unusual NAS metadata is a per-file error.
+                # Preserve the durable task and continue inventorying siblings.
+                self.db.record_error(job_id, media_id, path, "inventory", exc,
+                                     project_id or add_project_id)
+            self._inventory_done = index
             if progress:
                 progress(index, len(files), f"盘点 {path.name}")
             if project_id is not None and (index == 1 or index % self.config.scan.batch_size == 0 or index == len(files)):
@@ -317,6 +349,7 @@ class ScanService:
                 for future in as_completed(futures):
                     self.controller.checkpoint()
                     media_id, item, _ = futures[future]
+                    self._inventory_path = item.path
                     try:
                         scope_project_id = project_id if project_id is not None else add_project_id
                         # Only an external comparison owns an incremental
@@ -336,7 +369,8 @@ class ScanService:
                     except Exception as exc:
                         failed += 1
                         self.db.set_scan_job_items_state(job_id, [media_id], "error", str(exc))
-                        self.db.record_error(job_id, media_id, item.path, "feature", exc)
+                        self.db.record_error(job_id, media_id, item.path, "feature", exc,
+                                             project_id or add_project_id)
                         with self.db.transaction() as con:
                             con.execute("UPDATE media_item SET scan_status='error' WHERE id=?", (media_id,))
                         if batch_id is not None:
@@ -383,6 +417,7 @@ class ScanService:
         job_id = 0
         self._current_job_id = 0
         processed = failed = 0
+        scan_stage = "inventory"
         try:
             job_id, items = self.inventory(roots, mode, progress, project_id, target_project_id,
                                            add_project_id, excluded_paths, existing_job_id)
@@ -392,6 +427,8 @@ class ScanService:
             self.db.add_scan_job_items(job_id, ((media_id, item.path) for media_id, item, _changed in pending))
             self.db.set_job_phase(job_id, "features")
             self.db.update_job(job_id, "running", 0, 0, len(pending))
+            scan_stage = "features"
+            self._inventory_total = len(pending)
             if batch_id is not None:
                 pending_ids = {entry[0] for entry in pending}
                 for media_id, item, _changed in items:
@@ -445,14 +482,30 @@ class ScanService:
             return job_id
         except Exception as exc:
             job_id = job_id or self._current_job_id
+            state_project_id = project_id or add_project_id
+            if job_id and scan_stage == "features":
+                counts = self.db.scan_job_item_counts(job_id)
+                processed = counts["completed"] + counts["error"]
+                failed = counts["error"]
+            reported_done = processed if scan_stage == "features" else self._inventory_done
             if job_id:
-                self.db.update_job(job_id, "failed", processed, failed)
+                self.db.update_job(job_id, "failed", reported_done, failed,
+                                   self._inventory_total or None)
+            self.db.record_error_event(
+                "task", "scan_task", exc, stage=scan_stage,
+                project_id=state_project_id, job_id=job_id or None,
+                path=self._inventory_path, details="".join(traceback.format_exception(exc)),
+                retryable=bool(job_id))
             if project_id is not None:
                 self.db.set_project_scan_state(project_id, "error", job_id=job_id or None,
-                                               done=processed, error=f"{type(exc).__name__}: {exc}")
+                                               done=reported_done, total=self._inventory_total or None,
+                                               current_path=self._inventory_path,
+                                               error=f"{type(exc).__name__}: {exc}")
             elif add_project_id is not None:
                 self.db.set_project_scan_state(add_project_id, "error", job_id=job_id or None,
-                                               done=processed, error=f"{type(exc).__name__}: {exc}")
+                                               done=reported_done, total=self._inventory_total or None,
+                                               current_path=self._inventory_path,
+                                               error=f"{type(exc).__name__}: {exc}")
             if batch_id is not None:
                 self.db.finish_incremental_batch(batch_id, "failed")
             raise
@@ -608,9 +661,24 @@ class ScanService:
                          excluded_paths=self.project_exclusion_paths(project_id), source_kind="project_full")
 
     def retry_errors(self, job_id: int) -> int:
-        with self.db.connect() as con:
-            paths = [Path(row[0]) for row in con.execute("SELECT DISTINCT path FROM scan_error WHERE scan_job_id=? AND resolved=0", (job_id,))]
-        return self.incremental_scan(paths)
+        events = self.db.list_error_events(2000, category="scan", resolved=False,
+                                           job_id=job_id)
+        retryable = [row for row in events if bool(row["retryable"])]
+        paths = [path for row in retryable
+                 if (path := self.db.resolve_error_event_path(row)) is not None]
+        if not paths:
+            raise ValueError("该任务没有可重试的扫描错误")
+        retry_job_id = self.incremental_scan(paths)
+        new_failures = self.db.list_error_events(1, category="scan", resolved=False,
+                                                 job_id=retry_job_id)
+        for row in retryable:
+            error_id = int(row["id"])
+            if new_failures:
+                self.db.increment_error_retry(error_id)
+            else:
+                self.db.increment_error_retry(error_id)
+                self.db.set_error_resolved(error_id, True)
+        return retry_job_id
 
     def _resume_feature_job(self, row, batch,
                             progress: Callable[[int, int, str], None] | None = None) -> int:

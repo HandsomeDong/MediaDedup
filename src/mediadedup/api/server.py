@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import copy
 import hashlib
 import json
 import shutil
@@ -426,12 +427,23 @@ def create_api_app(services: ApplicationServices | None = None, *, data_root: Pa
             raise _translate_error(exc) from exc
 
     @app.get("/api/v1/errors")
-    def errors(limit: int = Query(500, ge=1, le=2000)):
-        return services.results.errors(limit)
+    def errors(limit: int = Query(500, ge=1, le=2000), category: str | None = None,
+               resolved: str = "false", project_id: int | None = None,
+               job_id: int | None = None):
+        normalized_resolved = resolved.strip().lower()
+        if normalized_resolved not in {"true", "false", "all"}:
+            raise HTTPException(422, "resolved must be true, false, or all")
+        resolved_filter = None if normalized_resolved == "all" else normalized_resolved == "true"
+        return services.results.errors(limit, category=category, resolved=resolved_filter,
+                                       project_id=project_id, job_id=job_id)
 
     @app.delete("/api/v1/errors/{error_id}")
     def delete_error(error_id: int) -> dict[str, bool]:
-        return {"deleted": services.database.delete_scan_error(error_id)}
+        return {"deleted": services.database.delete_error_event(error_id)}
+
+    @app.patch("/api/v1/errors/{error_id}/resolved")
+    def resolve_error(error_id: int, resolved: bool = True) -> dict[str, bool]:
+        return {"updated": services.database.set_error_resolved(error_id, resolved)}
 
     @app.post("/api/v1/errors/{error_id}/reveal")
     def reveal_error(error_id: int) -> dict[str, bool]:
@@ -443,7 +455,7 @@ def create_api_app(services: ApplicationServices | None = None, *, data_root: Pa
 
     @app.delete("/api/v1/errors", status_code=200)
     def clear_errors() -> dict[str, int]:
-        return {"deleted": services.database.clear_scan_errors()}
+        return {"deleted": services.database.clear_resolved_error_events()}
 
     @app.get("/api/v1/quarantine")
     def quarantine_items():
@@ -527,10 +539,21 @@ def create_api_app(services: ApplicationServices | None = None, *, data_root: Pa
                         409, f"Windows 访问路径必须是绝对盘符或完整 UNC 路径：{raw_client}")
                 normalized_mappings[server_root] = str(windows_path)
             values["windows_path_mappings"] = normalized_mappings
+        previous = {key: copy.deepcopy(getattr(target, attribute))
+                    for key, (target, attribute) in mapping.items() if key in values}
         for key, value in values.items():
             target, attribute = mapping[key]
             setattr(target, attribute, value)
-        services.config.save(services.layout.config)
+        try:
+            services.config.save(services.layout.config)
+        except OSError as exc:
+            for key, value in previous.items():
+                target, attribute = mapping[key]
+                setattr(target, attribute, value)
+            services.database.record_error_event(
+                "storage", "save_storage_settings", exc,
+                details=f"settings path: {services.layout.config}")
+            raise _translate_error(exc) from exc
         return settings()
 
     @app.get("/api/v1/storage/media-roots")
@@ -540,6 +563,14 @@ def create_api_app(services: ApplicationServices | None = None, *, data_root: Pa
     @app.get("/api/v1/storage/incremental-roots")
     def incremental_roots() -> list[dict[str, Any]]:
         return services.incremental_roots()
+
+    @app.delete("/api/v1/storage/roots")
+    def remove_storage_root(scope: str = Query(pattern="^(media|incremental)$"),
+                            path: str = Query(min_length=1)) -> dict[str, Any]:
+        try:
+            return services.remove_storage_root(scope, path)
+        except BaseException as exc:
+            raise _translate_error(exc) from exc
 
     @app.post("/api/v1/storage/windows-client-path")
     def windows_client_path(body: DataRootRequest) -> dict[str, Any]:

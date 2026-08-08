@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import threading
+import traceback
 import uuid
 import os
 import re
@@ -8,7 +9,9 @@ import subprocess
 import sys
 import base64
 import json
+import sqlite3
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path, PureWindowsPath
 from typing import Any, Callable
 
@@ -24,6 +27,7 @@ from mediadedup.services.quarantine import QuarantineService
 from mediadedup.services.thumbnails import ThumbnailCache
 from mediadedup.services.app_data_reset import AppDataResetService
 from mediadedup.models import MediaType
+from mediadedup.domain.storage import StorageProbe, StorageState
 
 
 class ProjectApplicationService:
@@ -65,8 +69,12 @@ class ProjectApplicationService:
         return projects
 
     def create(self, name: str, path: str) -> dict[str, Any]:
-        project_id = self.db.create_project(name.strip(), Path(path))
-        return to_dict(self.db.get_project(project_id))
+        try:
+            project_id = self.db.create_project(name.strip(), Path(path))
+            return to_dict(self.db.get_project(project_id))
+        except (OSError, sqlite3.Error) as exc:
+            self.db.record_error_event("project", "create_project", exc, path=path)
+            raise
 
     def rename(self, project_id: int, name: str) -> dict[str, Any]:
         self.db.rename_project(project_id, name)
@@ -76,8 +84,13 @@ class ProjectApplicationService:
         return to_dict(row)
 
     def relocate(self, project_id: int, path: str) -> dict[str, Any]:
-        self.db.update_project_path(project_id, Path(path))
-        return to_dict(self.db.get_project(project_id))
+        try:
+            self.db.update_project_path(project_id, Path(path))
+            return to_dict(self.db.get_project(project_id))
+        except (OSError, sqlite3.Error) as exc:
+            self.db.record_error_event("project", "relocate_project", exc,
+                                       project_id=project_id, path=path)
+            raise
 
     def delete(self, project_id: int) -> None:
         self.db.delete_project(project_id)
@@ -114,21 +127,46 @@ class ResultApplicationService:
         self.quarantine = quarantine
         self.thumbnails = thumbnails
 
+    def _resolve_match_paths(self, item: dict[str, Any], project_id: int | None = None) -> dict[str, Any]:
+        for prefix in ("left", "right"):
+            media_id = item.get(f"{prefix}_media_id")
+            if media_id is not None:
+                item[f"{prefix}_path"] = str(self.db.resolve_media_path(int(media_id), project_id))
+        return item
+
+    def _scope_project_id(self, scope_type: str, scope_id: int) -> int | None:
+        if scope_type == "project":
+            return scope_id
+        with self.db.connect() as con:
+            row = con.execute("SELECT project_id FROM project_incremental_batch WHERE id=?",
+                              (scope_id,)).fetchone()
+        return int(row[0]) if row is not None else None
+
     def duplicates(self, limit: int = 200, minimum_similarity: float | None = None) -> list[dict[str, Any]]:
         threshold = self.config.matching.display_similarity_threshold if minimum_similarity is None else minimum_similarity
-        return [to_dict(row) for row in self.db.list_matches(min(limit, 1000), threshold)]
+        return [self._resolve_match_paths(to_dict(row))
+                for row in self.db.list_matches(min(limit, 1000), threshold)]
 
-    def errors(self, limit: int = 500) -> list[dict[str, Any]]:
-        with self.db.connect() as con:
-            rows = con.execute("""SELECT * FROM scan_error WHERE resolved=0
-                ORDER BY created_at DESC,id DESC LIMIT ?""", (min(limit, 2000),)).fetchall()
-        return [to_dict(row) for row in rows]
+    def errors(self, limit: int = 500, *, category: str | None = None,
+               resolved: bool | None = False, project_id: int | None = None,
+               job_id: int | None = None) -> list[dict[str, Any]]:
+        result = []
+        for row in self.db.list_error_events(limit, category=category, resolved=resolved,
+                                             project_id=project_id, job_id=job_id):
+            item = to_dict(row)
+            item["scan_job_id"] = item.get("scan_job_id")
+            item["media_id"] = item.get("media_id")
+            resolved_path = self.db.resolve_error_event_path(row)
+            item["stored_path"] = item.get("path")
+            item["path"] = str(resolved_path) if resolved_path is not None else None
+            result.append(item)
+        return result
 
     def duplicate_detail(self, match_id: int) -> dict[str, Any]:
         row = self.db.get_match(match_id)
         if row is None:
             raise KeyError(match_id)
-        return to_dict(row)
+        return self._resolve_match_paths(to_dict(row))
 
     def grouped_duplicates(self, limit: int = 1000, minimum_similarity: float | None = None) -> list[dict[str, Any]]:
         rows = self.duplicates(limit, minimum_similarity)
@@ -183,7 +221,8 @@ class ResultApplicationService:
         page_cursor = (str(decoded[0]), int(decoded[1])) if decoded else None
         rows, total, snapshot = self.db.scoped_match_page(
             scope_type, scope_id, threshold, limit, snapshot, page_cursor)
-        items = [to_dict(row) for row in rows]
+        project_id = self._scope_project_id(scope_type, scope_id)
+        items = [self._resolve_match_paths(to_dict(row), project_id) for row in rows]
         cumulative = max(0, loaded_before) + len(items)
         next_cursor = None
         if cumulative < total and items:
@@ -243,7 +282,8 @@ class ResultApplicationService:
         rows, total, snapshot = self.db.scoped_folder_match_page(
             scope_type, scope_id, threshold, str(folders[0]), str(folders[1]),
             limit, snapshot, page_cursor)
-        items = [to_dict(row) for row in rows]
+        project_id = self._scope_project_id(scope_type, scope_id)
+        items = [self._resolve_match_paths(to_dict(row), project_id) for row in rows]
         cumulative = max(0, loaded_before) + len(items)
         next_cursor = None
         if cumulative < total and items:
@@ -280,7 +320,8 @@ class ResultApplicationService:
         for match_id in dict.fromkeys(match_ids):
             detail = self.db.get_match(match_id)
             if detail:
-                entries.setdefault(int(detail[f"{prefix}_media_id"]), Path(detail[f"{prefix}_path"]))
+                media_id = int(detail[f"{prefix}_media_id"])
+                entries.setdefault(media_id, self.db.resolve_media_path(media_id))
         result = self.recycle_bin.recycle_many([(path, media_id) for media_id, path in entries.items()])
         return {"successful": [str(path) for path in result.successful],
                 "failures": [{"path": str(path), "error": error} for path, error in result.failures]}
@@ -294,22 +335,24 @@ class ResultApplicationService:
         if not detail:
             raise KeyError(match_id)
         prefix = "left" if side.upper() == "A" else "right"
-        return self.quarantine.quarantine(Path(detail[f"{prefix}_path"]), int(detail[f"{prefix}_media_id"]))
+        media_id = int(detail[f"{prefix}_media_id"])
+        return self.quarantine.quarantine(self.db.resolve_media_path(media_id), media_id)
 
     def thumbnail(self, media_id: int, blurred: bool, width: int = 480, height: int = 360) -> Path:
         with self.db.connect() as con:
-            row = con.execute("SELECT path,media_type,duration_ms FROM media_item WHERE id=?", (media_id,)).fetchone()
+            row = con.execute("SELECT media_type,duration_ms FROM media_item WHERE id=?", (media_id,)).fetchone()
         if not row:
             raise KeyError(media_id)
         timestamp = int(row["duration_ms"] or 0) // 3 if row["media_type"] == "video" else None
-        return self.thumbnails.get(Path(row["path"]), (min(width, 1280), min(height, 960)), blurred, timestamp)
+        return self.thumbnails.get(self.db.resolve_media_path(media_id),
+                                   (min(width, 1280), min(height, 960)), blurred, timestamp)
 
     def media_content(self, media_id: int) -> Path:
         with self.db.connect() as con:
-            row = con.execute("SELECT path FROM media_item WHERE id=? AND is_available=1", (media_id,)).fetchone()
+            row = con.execute("SELECT id FROM media_item WHERE id=? AND is_available=1", (media_id,)).fetchone()
         if not row:
             raise KeyError(media_id)
-        path = Path(row["path"])
+        path = self.db.resolve_media_path(media_id)
         if not path.is_file():
             raise FileNotFoundError(path)
         return path
@@ -328,10 +371,12 @@ class ResultApplicationService:
 
     def reveal_error(self, error_id: int) -> None:
         with self.db.connect() as con:
-            row = con.execute("SELECT path FROM scan_error WHERE id=?", (error_id,)).fetchone()
+            row = con.execute("SELECT * FROM error_event WHERE id=?", (error_id,)).fetchone()
         if not row:
             raise KeyError(error_id)
-        path = Path(row["path"])
+        path = self.db.resolve_error_event_path(row)
+        if path is None:
+            raise ValueError("该错误记录没有关联路径")
         if sys.platform == "win32":
             if path.exists():
                 subprocess.Popen(["explorer", "/select,", os.path.normpath(str(path))])
@@ -405,6 +450,25 @@ class TaskApplicationService:
                     self._emit(event_type, operation_id=operation_id, job_id=job_id,
                                status=status, result_id=result_id)
                 except BaseException as exc:
+                    job_id = int(scanner._current_job_id or 0) or None
+                    project_id = None
+                    already_recorded = False
+                    if job_id is not None:
+                        with self.db.connect() as con:
+                            job = con.execute("""SELECT project_id,target_project_id FROM scan_job
+                                WHERE id=?""", (job_id,)).fetchone()
+                            already_recorded = con.execute("""SELECT 1 FROM error_event
+                                WHERE category='task' AND scan_job_id=? LIMIT 1""",
+                                (job_id,)).fetchone() is not None
+                        if job is not None:
+                            value = job["project_id"] or job["target_project_id"]
+                            project_id = int(value) if value is not None else None
+                    if not already_recorded:
+                        self.db.record_error_event(
+                            "task", "background_worker", exc, stage="background",
+                            project_id=project_id, job_id=job_id,
+                            details="".join(traceback.format_exception(exc)),
+                            retryable=job_id is not None)
                     self._emit("stopped", operation_id=operation_id,
                                error=f"{type(exc).__name__}: {exc}")
                 finally:
@@ -645,8 +709,15 @@ class ApplicationServices:
         with self.database.connect() as con:
             media = con.execute("""SELECT COUNT(*) total,COALESCE(SUM(file_size),0) bytes,
                 SUM(scan_status='pending' OR scan_status='inventoried') pending,
-                SUM(scan_status='error') failed FROM media_item WHERE is_available=1""").fetchone()
-            matches = con.execute("SELECT COUNT(*) FROM duplicate_match").fetchone()[0]
+                SUM(scan_status='error') failed FROM media_item m
+                WHERE m.is_available=1 AND EXISTS (
+                    SELECT 1 FROM scan_project_media pm
+                    WHERE pm.media_id=m.id AND pm.is_available=1)""").fetchone()
+            matches = con.execute("""SELECT COUNT(*) FROM duplicate_match d
+                WHERE EXISTS (SELECT 1 FROM project_duplicate_match p
+                              WHERE p.duplicate_match_id=d.id)
+                   OR EXISTS (SELECT 1 FROM project_incremental_match i
+                              WHERE i.duplicate_match_id=d.id)""").fetchone()[0]
             projects = con.execute("SELECT COUNT(*) FROM scan_project").fetchone()[0]
         return {"media_count": int(media["total"] or 0), "media_bytes": int(media["bytes"] or 0),
                 "pending_count": int(media["pending"] or 0), "failed_count": int(media["failed"] or 0),
@@ -719,17 +790,64 @@ class ApplicationServices:
             raise ValueError("不支持的存储目录类型")
         configured_roots = (self.config.storage.media_browse_roots if scope == "media"
                             else self.config.storage.incremental_browse_roots)
-        roots: list[dict[str, Any]] = []
-        for configured in configured_roots:
-            path = Path(configured).expanduser()
-            exists = path.is_dir()
-            roots.append({
-                "name": path.name or str(path),
-                "path": str(path),
-                "exists": exists,
-                "readable": exists and os.access(path, os.R_OK),
-            })
-        return roots
+        paths = [Path(configured).expanduser() for configured in configured_roots]
+        probes: dict[int, StorageProbe] = {}
+        if paths:
+            # Each probe already has its own process timeout. Running them in
+            # parallel prevents one dead NAS mount from delaying healthy roots.
+            with ThreadPoolExecutor(max_workers=min(8, len(paths))) as pool:
+                futures = {pool.submit(self.storage.probe_cached, path): index
+                           for index, path in enumerate(paths)}
+                for future in as_completed(futures):
+                    index = futures[future]
+                    try:
+                        probes[index] = future.result()
+                    except BaseException as exc:
+                        probes[index] = StorageProbe(
+                            paths[index], StorageState.STORAGE_OFFLINE, True, False, False,
+                            error=f"{type(exc).__name__}: {exc}")
+        return [{
+            "name": path.name or str(path),
+            "path": str(path),
+            "exists": probes[index].exists,
+            "readable": probes[index].readable,
+            "storage_state": probes[index].state.value,
+            "error": probes[index].error,
+            "latency_ms": probes[index].latency_ms,
+        } for index, path in enumerate(paths)]
+
+    def remove_storage_root(self, scope: str, path_text: str) -> dict[str, Any]:
+        if scope not in {"media", "incremental"}:
+            raise ValueError("unsupported storage root scope")
+        target = str(Path(path_text).expanduser())
+        key = lambda value: os.path.normcase(os.path.normpath(str(Path(value).expanduser())))
+        target_key = key(target)
+        attribute = ("media_browse_roots" if scope == "media"
+                     else "incremental_browse_roots")
+        current = list(getattr(self.config.storage, attribute))
+        retained = [value for value in current if key(value) != target_key]
+        removed = len(retained) != len(current)
+        if removed:
+            old_mappings = dict(self.config.storage.windows_path_mappings)
+            setattr(self.config.storage, attribute, retained)
+            referenced = {
+                key(value)
+                for value in (*self.config.storage.media_browse_roots,
+                              *self.config.storage.incremental_browse_roots)
+            }
+            if target_key not in referenced:
+                for mapping_root in list(self.config.storage.windows_path_mappings):
+                    if key(mapping_root) == target_key:
+                        self.config.storage.windows_path_mappings.pop(mapping_root, None)
+            try:
+                self.config.save(self.layout.config)
+            except OSError as exc:
+                setattr(self.config.storage, attribute, current)
+                self.config.storage.windows_path_mappings = old_mappings
+                self.database.record_error_event(
+                    "storage", "remove_storage_root", exc, path=target)
+                raise
+        return {"removed": removed, "scope": scope, "path": target}
 
     def media_roots(self) -> list[dict[str, Any]]:
         return self.storage_roots("media")
@@ -814,8 +932,20 @@ class ApplicationServices:
                 if str(row["mode"]) == "compare"]
 
     def incremental_matches(self, batch_id: int) -> list[dict[str, Any]]:
-        return [to_dict(row) for row in self.database.list_incremental_matches(
-            batch_id, self.config.matching.display_similarity_threshold)]
+        with self.database.connect() as con:
+            batch = con.execute("SELECT project_id FROM project_incremental_batch WHERE id=?",
+                                (batch_id,)).fetchone()
+        project_id = int(batch["project_id"]) if batch is not None else None
+        result = []
+        for row in self.database.list_incremental_matches(
+                batch_id, self.config.matching.display_similarity_threshold):
+            item = to_dict(row)
+            item["source_path"] = str(self.database.resolve_media_path(
+                int(item["source_media_id"])))
+            item["project_path"] = str(self.database.resolve_media_path(
+                int(item["project_media_id"]), project_id))
+            result.append(item)
+        return result
 
     def quarantine_items(self) -> list[dict[str, Any]]:
         return [to_dict(row) for row in self.database.list_quarantine()]

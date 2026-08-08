@@ -10,6 +10,8 @@ from mediadedup.application.services import ApplicationServices
 from mediadedup.db import Database
 from mediadedup.infrastructure.data_location import BootstrapConfig, DataLayout, DataMigrationService, validate_data_root
 from mediadedup.infrastructure.storage_health import StorageHealthService
+from mediadedup.models import InventoryItem, MediaType
+from mediadedup.platform import normalize_path
 from mediadedup.runtime import create_services
 from mediadedup.domain.storage import StorageProbe, StorageState
 from mediadedup.services.scanner import ScanService
@@ -86,10 +88,12 @@ def test_media_root_settings_and_safe_server_directory_browser(tmp_path: Path) -
     else:
         assert unmapped.json()["available"] is False
     roots = client.get("/api/v1/storage/media-roots").json()
-    assert roots == [{"name": allowed.name, "path": str(allowed), "exists": True, "readable": True}]
+    assert roots[0] | {"latency_ms": 0} == {
+        "name": allowed.name, "path": str(allowed), "exists": True, "readable": True,
+        "storage_state": "available", "error": None, "latency_ms": 0}
     incremental_roots = client.get("/api/v1/storage/incremental-roots").json()
-    assert incremental_roots == [{"name": incremental.name, "path": str(incremental),
-                                  "exists": True, "readable": True}]
+    assert incremental_roots[0]["path"] == str(incremental)
+    assert incremental_roots[0]["storage_state"] == "available"
 
     listing = client.get("/api/v1/storage/browse", params={"path": str(allowed)})
     assert listing.status_code == 200
@@ -154,6 +158,60 @@ def test_directory_browser_preserves_configured_alias_after_security_resolution(
     mapped = services.windows_client_path(str(real_root / "child" / "photo.jpg"))
     assert mapped["available"] is True
     assert mapped["path"] == r"Z:\child\photo.jpg"
+
+
+def test_storage_root_removal_is_isolated_and_idempotent(tmp_path: Path) -> None:
+    services = create_services(data_root=tmp_path / "data",
+                               bootstrap_path=tmp_path / "bootstrap.toml")
+    client = TestClient(create_api_app(services))
+    shared = tmp_path / "shared"; shared.mkdir()
+    other = tmp_path / "other"; other.mkdir()
+    client.put("/api/v1/settings", json={
+        "media_browse_roots": [str(shared), str(other)],
+        "incremental_browse_roots": [str(shared)],
+        "windows_path_mappings": {str(shared): "Z:\\", str(other): "Y:\\"},
+    })
+    first = client.delete("/api/v1/storage/roots",
+                          params={"scope": "media", "path": str(shared)})
+    assert first.status_code == 200 and first.json()["removed"] is True
+    settings = client.get("/api/v1/settings").json()
+    assert settings["media_browse_roots"] == [str(other)]
+    assert settings["incremental_browse_roots"] == [str(shared)]
+    assert str(shared) in settings["windows_path_mappings"]
+    second = client.delete("/api/v1/storage/roots",
+                           params={"scope": "media", "path": str(shared)})
+    assert second.json()["removed"] is False
+
+
+def test_error_api_filters_resolves_and_clears_only_resolved(tmp_path: Path) -> None:
+    services = create_services(data_root=tmp_path / "data",
+                               bootstrap_path=tmp_path / "bootstrap.toml")
+    client = TestClient(create_api_app(services))
+    scan_id = services.database.record_error_event(
+        "scan", "inspect_file", ValueError("bad image"), stage="inventory",
+        path=tmp_path / "bad.jpg", retryable=True)
+    services.database.record_error_event(
+        "system", "worker", RuntimeError("unexpected"), stage="background")
+    rows = client.get("/api/v1/errors", params={"category": "scan"}).json()
+    assert [row["id"] for row in rows] == [scan_id]
+    assert rows[0]["details"] and "ValueError: bad image" in rows[0]["details"]
+    assert client.patch(f"/api/v1/errors/{scan_id}/resolved").json()["updated"] is True
+    assert client.delete("/api/v1/errors").json()["deleted"] == 1
+    remaining = client.get("/api/v1/errors", params={"resolved": False}).json()
+    assert len(remaining) == 1 and remaining[0]["category"] == "system"
+
+
+def test_dashboard_counts_only_project_owned_media(tmp_path: Path) -> None:
+    services = create_services(data_root=tmp_path / "data",
+                               bootstrap_path=tmp_path / "bootstrap.toml")
+    orphan = tmp_path / "orphan.jpg"; orphan.write_bytes(b"orphan")
+    root_id = services.database.upsert_root(tmp_path, normalize_path(tmp_path), "volume")
+    stat = orphan.stat()
+    services.database.upsert_media(root_id, InventoryItem(
+        orphan, normalize_path(orphan), ".jpg", MediaType.IMAGE,
+        stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
+    result = TestClient(create_api_app(services)).get("/api/v1/dashboard").json()
+    assert result["media_count"] == 0 and result["pending_count"] == 0
 
 
 def test_project_delete_rejects_active_job_then_removes_database_records(tmp_path: Path) -> None:

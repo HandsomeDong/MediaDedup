@@ -47,6 +47,32 @@ def test_changed_and_unchanged_scan(database, config, source_image: Path) -> Non
         assert con.execute("SELECT COUNT(*) FROM scan_job WHERE status='completed'").fetchone()[0] == 2
 
 
+def test_inventory_file_failure_and_unsupported_files_do_not_abort_job(
+        database, config, source_image: Path, tmp_path: Path, monkeypatch) -> None:
+    import mediadedup.services.scanner as scanner_module
+    directory = tmp_path / "mixed"; directory.mkdir()
+    broken = directory / "broken.jpg"; broken.write_bytes(b"broken")
+    good = directory / "good.png"; shutil.copyfile(source_image, good)
+    unsupported = directory / "installer.exe"; unsupported.write_bytes(b"not media")
+    original = scanner_module.inspect_file
+
+    def inspect(path: Path):
+        if path == broken:
+            raise OverflowError("simulated oversized timestamp")
+        return original(path)
+
+    monkeypatch.setattr(scanner_module, "inspect_file", inspect)
+    job_id = ScanService(database, config).scan([directory])
+    with database.connect() as con:
+        job = con.execute("SELECT status FROM scan_job WHERE id=?", (job_id,)).fetchone()
+        paths = {row[0] for row in con.execute("SELECT path FROM media_item")}
+        errors = con.execute("SELECT category,stage,message FROM error_event").fetchall()
+    assert job["status"] == "completed"
+    assert paths == {str(good)}
+    assert any(row["category"] == "scan" and row["stage"] == "inventory"
+               and "oversized timestamp" in row["message"] for row in errors)
+
+
 def test_project_scan_saves_project_and_file_information(database, config, source_image: Path, tmp_path: Path) -> None:
     project_dir = tmp_path / "收藏项目"; project_dir.mkdir()
     target = project_dir / "项目 图片.png"; shutil.copyfile(source_image, target)

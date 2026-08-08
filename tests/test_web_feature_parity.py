@@ -126,6 +126,9 @@ def test_web_live_updates_use_sse_without_periodic_full_page_repaint() -> None:
     index = (Path(__file__).resolve().parents[1] / "src" / "mediadedup" / "web" /
              "index.html").read_text(encoding="utf-8")
     assert "new EventSource('/api/v1/events')" in script
+    assert "['dashboard','projects','duplicates'].includes(state.page)" in script
+    assert "if (liveRefreshTimer !== null) return" in script
+    assert "!(state.health&&state.health.current_task)" not in script
     assert "function morphNode" in script
     assert "updateContentSmoothly" in script
     assert "}, 3000);" not in script

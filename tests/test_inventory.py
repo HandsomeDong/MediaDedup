@@ -3,7 +3,8 @@ from __future__ import annotations
 from pathlib import Path
 
 from mediadedup.models import MediaType
-from mediadedup.services.inventory import enumerate_files, inspect_file, quick_inventory
+from mediadedup.services.inventory import (SQLITE_INTEGER_MAX, enumerate_files, inspect_file,
+                                           quick_inventory, sqlite_integer)
 
 
 def test_inventory_counts_and_unreadable(source_image: Path, tmp_path: Path) -> None:
@@ -19,6 +20,11 @@ def test_inventory_counts_and_unreadable(source_image: Path, tmp_path: Path) -> 
 def test_missing_file_is_unreadable(tmp_path: Path) -> None:
     item = inspect_file(tmp_path / "moved while scanning.jpg")
     assert not item.readable and item.media_type is MediaType.IMAGE
+
+
+def test_filesystem_integers_are_safe_for_sqlite() -> None:
+    assert sqlite_integer(910_692_730_085_477_580_700) == SQLITE_INTEGER_MAX
+    assert sqlite_integer(-(10 ** 30)) == -(2 ** 63)
 
 
 def test_enumeration_excludes_individual_files_and_folders(tmp_path: Path) -> None:

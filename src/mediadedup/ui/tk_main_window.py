@@ -287,7 +287,7 @@ class MainWindow:
         nav = tk.Listbox(outer, width=19, bg="#171d26", fg="#e8edf2", selectbackground="#285a80",
                          activestyle="none", borderwidth=0, font=("Segoe UI", 11), exportselection=False)
         nav.pack(side="left", fill="y")
-        names = ["首页仪表盘", "扫描项目", "增量查重", "重复组", "隔离区", "扫描错误", "设置"]
+        names = ["首页仪表盘", "扫描项目", "增量查重", "重复组", "隔离区", "错误记录", "设置"]
         for name in names: nav.insert("end", f"  {name}")
         self.container = ttk.Frame(outer); self.container.pack(side="left", fill="both", expand=True)
         self.pages: list[ttk.Frame] = []
@@ -454,7 +454,7 @@ class MainWindow:
 
     def _errors(self) -> ttk.Frame:
         page = ttk.Frame(self.container, padding=18)
-        ttk.Label(page, text="扫描错误", style="Heading.TLabel").pack(anchor="w")
+        ttk.Label(page, text="错误记录", style="Heading.TLabel").pack(anchor="w")
         columns = ("job", "stage", "path", "kind", "message")
         self.errors = ttk.Treeview(page, columns=columns, show="headings")
         for key, title, width in zip(columns, ("任务", "阶段", "文件", "类型", "信息"), (60, 90, 360, 110, 360)):
@@ -464,8 +464,9 @@ class MainWindow:
         ttk.Button(bar, text="刷新", command=self.refresh_errors).pack(side="left")
         ttk.Button(bar, text="打开文件所在文件夹", command=self.open_error_folder).pack(side="left", padx=6)
         ttk.Button(bar, text="重试所选任务的失败文件", command=self.retry_selected_error).pack(side="left", padx=6)
-        ttk.Button(bar, text="清除选中错误", command=self.delete_selected_error).pack(side="left", padx=6)
-        ttk.Button(bar, text="一键清空全部错误", command=self.clear_all_errors).pack(side="left", padx=6)
+        ttk.Button(bar, text="标记选中为已解决", command=self.resolve_selected_error).pack(side="left", padx=6)
+        ttk.Button(bar, text="删除选中错误", command=self.delete_selected_error).pack(side="left", padx=6)
+        ttk.Button(bar, text="清理已解决记录", command=self.clear_all_errors).pack(side="left", padx=6)
         self.errors.bind("<Double-1>", lambda _event: self.open_error_folder())
         return page
 
@@ -1110,8 +1111,12 @@ class MainWindow:
 
     def refresh_errors(self) -> None:
         self.errors.delete(*self.errors.get_children())
-        with self.database.connect() as con: rows = list(con.execute("SELECT * FROM scan_error ORDER BY id DESC LIMIT 1000"))
-        for row in rows: self.errors.insert("", "end", iid=str(row["id"]), values=(row["scan_job_id"] or "", row["stage"], row["path"], row["error_type"], row["message"]))
+        rows = self.database.list_error_events(1000, resolved=False)
+        for row in rows:
+            path = self.database.resolve_error_event_path(row)
+            self.errors.insert("", "end", iid=str(row["id"]), values=(
+                row["scan_job_id"] or "", f"{row['category']} / {row['stage'] or row['operation']}",
+                str(path) if path else "", row["error_type"], row["message"]))
 
     def _selected_path(self) -> str | None:
         if self._selected_match_id() is None:
@@ -1400,7 +1405,7 @@ class MainWindow:
     def open_error_folder(self) -> None:
         selection = self.errors.selection()
         if not selection:
-            messagebox.showinfo("提示", "请先选择一条扫描错误")
+            messagebox.showinfo("提示", "请先选择一条错误记录")
             return
         values = self.errors.item(selection[0], "values")
         if len(values) < 3 or not values[2]:
@@ -1419,15 +1424,22 @@ class MainWindow:
     def delete_selected_error(self) -> None:
         selection = self.errors.selection()
         if not selection:
-            messagebox.showinfo("提示", "请先选择一条扫描错误"); return
-        if messagebox.askyesno("清除扫描错误", "只清除选中的错误记录？不会修改媒体文件。"):
-            self.database.delete_scan_error(int(selection[0])); self.refresh_errors()
+            messagebox.showinfo("提示", "请先选择一条错误记录"); return
+        if messagebox.askyesno("删除错误记录", "只删除选中的错误记录？不会修改媒体文件。"):
+            self.database.delete_error_event(int(selection[0])); self.refresh_errors()
+
+    def resolve_selected_error(self) -> None:
+        selection = self.errors.selection()
+        if not selection:
+            messagebox.showinfo("提示", "请先选择一条错误记录"); return
+        self.database.set_error_resolved(int(selection[0]), True)
+        self.refresh_errors()
 
     def clear_all_errors(self) -> None:
-        if not messagebox.askyesno("清空扫描错误", "确定清空全部扫描错误记录吗？不会修改媒体文件。"):
+        if not messagebox.askyesno("清理错误记录", "确定清理全部已解决记录吗？不会修改媒体文件。"):
             return
-        count = self.database.clear_scan_errors(); self.refresh_errors()
-        messagebox.showinfo("完成", f"已清除 {count} 条扫描错误记录。")
+        count = self.database.clear_resolved_error_events(); self.refresh_errors()
+        messagebox.showinfo("完成", f"已清理 {count} 条已解决记录。")
 
     def apply_settings(self) -> None:
         self.config.scan.image_workers = self.image_workers.get(); self.config.scan.video_workers = self.video_workers.get()

@@ -79,3 +79,33 @@ def test_folder_groups_are_server_aggregated_and_scope_clear_isolated(tmp_path: 
     assert cleared == {"unlinked": 25, "deleted": 25}
     scopes = client.get("/api/v1/duplicate-scopes").json()
     assert scopes["projects"][0]["total_count"] == 0
+
+
+def test_scoped_results_and_folder_groups_follow_relocated_project(tmp_path: Path) -> None:
+    services, project_id = _seed_scoped_matches(tmp_path, 5)
+    with services.database.connect() as con:
+        job_id = int(con.execute(
+            "SELECT id FROM scan_job WHERE project_id=?", (project_id,)).fetchone()[0])
+        media = con.execute("SELECT id,path FROM media_item ORDER BY id").fetchall()
+    for row in media:
+        services.database.link_project_media(project_id, int(row["id"]), job_id,
+                                             Path(row["path"]))
+    services.database.update_job(job_id, "completed")
+    new_root = tmp_path / "relocated"; new_root.mkdir()
+    services.database.update_project_path(project_id, new_root)
+    client = TestClient(create_api_app(services))
+
+    results = client.get(
+        "/api/v1/duplicate-results",
+        params={"scope_type": "project", "scope_id": project_id, "limit": 10},
+    ).json()
+    assert all(Path(item["left_path"]).is_relative_to(new_root)
+               and Path(item["right_path"]).is_relative_to(new_root)
+               for item in results["items"])
+    groups = client.get(
+        "/api/v1/duplicate-folder-groups",
+        params={"scope_type": "project", "scope_id": project_id, "limit": 10},
+    ).json()
+    assert all(Path(item["left_folder"]).is_relative_to(new_root)
+               and Path(item["right_folder"]).is_relative_to(new_root)
+               for item in groups["items"])

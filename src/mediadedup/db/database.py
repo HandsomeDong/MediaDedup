@@ -6,6 +6,7 @@ import os
 import queue
 import sqlite3
 import threading
+import traceback
 from concurrent.futures import Future
 from dataclasses import asdict
 from pathlib import Path
@@ -30,6 +31,12 @@ class Database:
         connection.create_function(
             "parent_folder", 1,
             lambda value: os.path.normpath(str(Path(str(value)).parent)) if value else "",
+            deterministic=True,
+        )
+        connection.create_function(
+            "project_path", 2,
+            lambda root, relative: str(Path(str(root)) / str(relative))
+            if root and relative else None,
             deterministic=True,
         )
         connection.execute("PRAGMA journal_mode=WAL")
@@ -140,10 +147,14 @@ class Database:
                 (status, storage_state, error[:2000] if error else None, retry_count,
                  status, status, retry_delay_seconds, retry_delay_seconds, job_id))
 
-    def upsert_media(self, root_id: int, item: InventoryItem) -> tuple[int, bool]:
+    def upsert_media(self, root_id: int, item: InventoryItem,
+                     existing_media_id: int | None = None) -> tuple[int, bool]:
         """Return media id and whether content metadata changed."""
         with self.transaction() as con:
-            previous = con.execute("SELECT * FROM media_item WHERE normalized_path=?", (item.normalized_path,)).fetchone()
+            previous = (con.execute("SELECT * FROM media_item WHERE id=?", (existing_media_id,)).fetchone()
+                        if existing_media_id is not None else None)
+            if previous is None:
+                previous = con.execute("SELECT * FROM media_item WHERE normalized_path=?", (item.normalized_path,)).fetchone()
             if previous is None and item.file_identity:
                 previous = con.execute(
                     "SELECT * FROM media_item WHERE device_or_volume_id=? AND file_identity=?",
@@ -293,6 +304,20 @@ class Database:
         return batch_id, job_id
 
     def update_project_path(self, project_id: int, path: Path) -> None:
+        with self.connect() as con:
+            active_before_write = con.execute("""SELECT id,status FROM scan_job
+                WHERE (project_id=? OR target_project_id=?)
+                  AND status IN ('running','paused','waiting_for_storage','retrying','cancelling')
+                ORDER BY id DESC LIMIT 1""", (project_id, project_id)).fetchone()
+            project_exists = con.execute(
+                "SELECT 1 FROM scan_project WHERE id=?", (project_id,)).fetchone()
+        if project_exists is None:
+            raise KeyError(project_id)
+        if active_before_write is not None:
+            raise RuntimeError(
+                f"project has unfinished job #{active_before_write['id']} "
+                f"({active_before_write['status']}); finish or cancel it before relocating"
+            )
         path = Path(path).expanduser()
         if not path.is_absolute():
             raise ValueError("请选择存在的绝对目录")
@@ -303,6 +328,14 @@ class Database:
         root_id = self.upsert_root(path, normalize_path(path), volume_id, True)
         normalized = normalize_path(path)
         with self.transaction() as con:
+            active = con.execute("""SELECT id,status FROM scan_job
+                WHERE (project_id=? OR target_project_id=?)
+                  AND status IN ('running','paused','waiting_for_storage','retrying','cancelling')
+                ORDER BY id DESC LIMIT 1""", (project_id, project_id)).fetchone()
+            if active is not None:
+                raise RuntimeError(
+                    f"项目仍有关联任务 #{active['id']}（{active['status']}），请先完成或取消任务再修改地址"
+                )
             con.execute("""UPDATE scan_project SET path=?,normalized_path=?,root_id=?,is_online=1,
                            updated_at=CURRENT_TIMESTAMP WHERE id=?""", (str(path), normalized, root_id, project_id))
 
@@ -351,21 +384,100 @@ class Database:
             con.execute("CREATE TEMP TABLE IF NOT EXISTS project_delete_media(media_id INTEGER PRIMARY KEY)")
             con.execute("DELETE FROM project_delete_media")
             con.execute("INSERT INTO project_delete_media SELECT media_id FROM scan_project_media WHERE project_id=?", (project_id,))
+            con.execute("""INSERT OR IGNORE INTO project_delete_media
+                SELECT i.media_id FROM project_incremental_item i
+                JOIN project_incremental_batch b ON b.id=i.batch_id
+                WHERE b.project_id=?""", (project_id,))
             con.execute("DELETE FROM scan_project WHERE id=?", (project_id,))
             con.execute("""DELETE FROM duplicate_match WHERE id IN (
                 SELECT d.id FROM duplicate_match d
                 WHERE NOT EXISTS (SELECT 1 FROM project_duplicate_match p WHERE p.duplicate_match_id=d.id)
                   AND NOT EXISTS (SELECT 1 FROM project_incremental_match b WHERE b.duplicate_match_id=d.id))""")
             con.execute("""DELETE FROM media_item WHERE id IN (SELECT media_id FROM project_delete_media)
-                           AND NOT EXISTS (SELECT 1 FROM scan_project_media pm WHERE pm.media_id=media_item.id)""")
+                           AND NOT EXISTS (SELECT 1 FROM scan_project_media pm WHERE pm.media_id=media_item.id)
+                           AND NOT EXISTS (SELECT 1 FROM project_incremental_item pi WHERE pi.media_id=media_item.id)""")
+            # Once the final project is removed, standalone rows left by old
+            # failed scans have no user-visible owner and must not keep the
+            # dashboard populated forever.
+            con.execute("""DELETE FROM media_item
+                WHERE NOT EXISTS (SELECT 1 FROM scan_project LIMIT 1)
+                  AND NOT EXISTS (SELECT 1 FROM scan_project_media pm WHERE pm.media_id=media_item.id)
+                  AND NOT EXISTS (SELECT 1 FROM project_incremental_item pi WHERE pi.media_id=media_item.id)""")
             con.execute("DROP TABLE project_delete_media")
 
-    def link_project_media(self, project_id: int, media_id: int, job_id: int) -> None:
+    @staticmethod
+    def _relative_project_path(root: Path, path: Path) -> tuple[str, str]:
+        try:
+            relative = Path(path).resolve(strict=False).relative_to(Path(root).resolve(strict=False))
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"文件不在项目目录中：{path}") from exc
+        display = os.path.normpath(str(relative))
+        parts = Path(display).parts
+        if display in {"", "."} or Path(display).is_absolute() or ".." in parts:
+            raise ValueError(f"无效的项目相对路径：{display}")
+        normalized = os.path.normcase(display) if os.name == "nt" else display
+        return display, normalized
+
+    def project_media_id_for_path(self, project_id: int, path: Path) -> int | None:
+        project = self.get_project(project_id)
+        if project is None:
+            raise KeyError(project_id)
+        _display, normalized = self._relative_project_path(Path(project["path"]), path)
+        with self.connect() as con:
+            row = con.execute("""SELECT media_id FROM scan_project_media
+                WHERE project_id=? AND normalized_relative_path=?""",
+                (project_id, normalized)).fetchone()
+        return int(row[0]) if row is not None else None
+
+    def link_project_media(self, project_id: int, media_id: int, job_id: int,
+                           path: Path | None = None) -> None:
+        project = self.get_project(project_id)
+        if project is None:
+            raise KeyError(project_id)
+        legacy_path_lookup = path is None
+        if legacy_path_lookup:
+            with self.connect() as con:
+                row = con.execute("SELECT path FROM media_item WHERE id=?", (media_id,)).fetchone()
+            if row is None:
+                raise KeyError(media_id)
+            path = Path(row["path"])
+        try:
+            relative, normalized = self._relative_project_path(Path(project["path"]), path)
+        except ValueError:
+            if not legacy_path_lookup:
+                raise
+            # Compatibility for pre-relative-path callers and unusual legacy
+            # memberships. New scanner calls always provide and validate path.
+            relative = normalized = None
         with self.transaction() as con:
-            con.execute("""INSERT INTO scan_project_media(project_id,media_id,last_seen_job_id,is_available)
-                           VALUES (?,?,?,1) ON CONFLICT(project_id,media_id) DO UPDATE SET
-                           last_seen_job_id=excluded.last_seen_job_id,is_available=1,last_seen_at=CURRENT_TIMESTAMP""",
-                        (project_id, media_id, job_id))
+            con.execute("""INSERT INTO scan_project_media
+                (project_id,media_id,last_seen_job_id,is_available,relative_path,normalized_relative_path)
+                VALUES (?,?,?,1,?,?) ON CONFLICT(project_id,media_id) DO UPDATE SET
+                last_seen_job_id=excluded.last_seen_job_id,is_available=1,
+                relative_path=excluded.relative_path,
+                normalized_relative_path=excluded.normalized_relative_path,
+                last_seen_at=CURRENT_TIMESTAMP""",
+                (project_id, media_id, job_id, relative, normalized))
+
+    def resolve_media_path(self, media_id: int, project_id: int | None = None) -> Path:
+        with self.connect() as con:
+            params: tuple[Any, ...]
+            project_filter = ""
+            if project_id is None:
+                params = (media_id,)
+            else:
+                project_filter = " AND pm.project_id=?"
+                params = (media_id, project_id)
+            location = con.execute("""SELECT p.path project_path,pm.relative_path
+                FROM scan_project_media pm JOIN scan_project p ON p.id=pm.project_id
+                WHERE pm.media_id=? AND pm.relative_path IS NOT NULL""" + project_filter +
+                " ORDER BY pm.is_available DESC,pm.project_id LIMIT 1", params).fetchone()
+            if location is not None:
+                return Path(location["project_path"]) / str(location["relative_path"])
+            row = con.execute("SELECT path FROM media_item WHERE id=?", (media_id,)).fetchone()
+        if row is None:
+            raise KeyError(media_id)
+        return Path(row["path"])
 
     def project_has_media(self, project_id: int, media_id: int) -> bool:
         """Return whether a media row was already associated with this project."""
@@ -560,12 +672,63 @@ class Database:
                   AND EXISTS (SELECT 1 FROM scan_job j WHERE j.id=scan_project.current_job_id)""")
             return int(completed)
 
-    def record_error(self, job_id: int | None, media_id: int | None, path: Path, stage: str, exc: BaseException) -> None:
+    def record_error_event(self, category: str, operation: str, exc: BaseException, *,
+                           stage: str | None = None, project_id: int | None = None,
+                           job_id: int | None = None, media_id: int | None = None,
+                           path: Path | str | None = None,
+                           destination: Path | str | None = None,
+                           details: str | None = None, retryable: bool = False) -> int:
+        stored_path = self._stored_error_path(project_id, path)
+        full_details = details or "".join(traceback.format_exception(exc))
         with self.transaction() as con:
-            con.execute(
-                "INSERT INTO scan_error(scan_job_id,media_id,path,stage,error_type,message) VALUES (?,?,?,?,?,?)",
-                (job_id, media_id, str(path), stage, type(exc).__name__, str(exc)[:2000]),
-            )
+            cursor = con.execute("""INSERT INTO error_event
+                (category,operation,stage,project_id,scan_job_id,media_id,path,destination_path,
+                 error_type,message,details,retryable)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (category, operation, stage, project_id, job_id, media_id,
+                 stored_path,
+                 str(destination) if destination is not None else None,
+                 type(exc).__name__, str(exc), full_details, int(retryable)))
+            return int(cursor.lastrowid)
+
+    def record_error(self, job_id: int | None, media_id: int | None, path: Path,
+                     stage: str, exc: BaseException, project_id: int | None = None) -> None:
+        # New failures are written only to error_event. scan_error remains a
+        # read-only legacy table whose rows were migrated by migration 013.
+        stored_path = self._stored_error_path(project_id, path)
+        with self.transaction() as con:
+            con.execute("""INSERT INTO error_event
+                (category,operation,stage,project_id,scan_job_id,media_id,path,error_type,
+                 message,details,retryable)
+                VALUES ('scan','scan_file',?,?,?,?,?,?,?,?,?)""",
+                (stage, project_id, job_id, media_id, stored_path, type(exc).__name__, str(exc),
+                 "".join(traceback.format_exception(exc)), int(job_id is not None)))
+
+    def _stored_error_path(self, project_id: int | None,
+                           path: Path | str | None) -> str | None:
+        if path is None:
+            return None
+        if project_id is None:
+            return str(path)
+        project = self.get_project(project_id)
+        if project is None:
+            return str(path)
+        try:
+            return self._relative_project_path(Path(project["path"]), Path(path))[0]
+        except ValueError:
+            return str(path)
+
+    def resolve_error_event_path(self, row: sqlite3.Row | Mapping[str, Any]) -> Path | None:
+        value = row["path"]
+        if value is None:
+            return None
+        project_id = row["project_id"] if "project_id" in row.keys() else None
+        candidate = Path(str(value))
+        if project_id is not None and not candidate.is_absolute():
+            project = self.get_project(int(project_id))
+            if project is not None:
+                return Path(project["path"]) / candidate
+        return candidate
 
     def save_match(self, match: MatchResult, *, project_id: int | None = None,
                    source_job_id: int | None = None, source_kind: str | None = None,
@@ -636,11 +799,24 @@ class Database:
                 defaults["reencode_score"], defaults["is_corrupt"]))
 
     def record_audit(self, action: str, source: Path, destination: Path | None, success: bool,
-                     error: str | None = None, quarantine_item_id: int | None = None) -> None:
+                     error: str | BaseException | None = None,
+                     quarantine_item_id: int | None = None) -> None:
+        error_message = str(error) if error is not None else None
+        error_type = type(error).__name__ if isinstance(error, BaseException) else "OperationError"
+        details = ("".join(traceback.format_exception(error))
+                   if isinstance(error, BaseException) else error_message)
         with self.transaction() as con:
             con.execute("""INSERT INTO file_audit_log(action,source_path,destination_path,success,error_message,quarantine_item_id)
                            VALUES (?,?,?,?,?,?)""", (action, str(source), str(destination) if destination else None,
-                           int(success), error[:2000] if error else None, quarantine_item_id))
+                           int(success), error_message, quarantine_item_id))
+            if not success:
+                con.execute("""INSERT INTO error_event
+                    (category,operation,stage,path,destination_path,error_type,message,retryable)
+                    VALUES ('file_operation',?,'operation',?,?,?, ?,0)""",
+                    (action, str(source), str(destination) if destination else None,
+                     error_type, error_message or "文件操作失败"))
+                con.execute("UPDATE error_event SET details=? WHERE id=last_insert_rowid()",
+                            (details,))
 
     def list_quarantine(self) -> list[sqlite3.Row]:
         with self.connect() as con:
@@ -714,6 +890,27 @@ class Database:
             return "JOIN project_incremental_match scope ON scope.duplicate_match_id=d.id AND scope.batch_id=?"
         raise ValueError("重复结果范围必须是 project 或 batch")
 
+    @staticmethod
+    def _duplicate_location_sql(scope_type: str) -> tuple[str, str, str]:
+        if scope_type == "project":
+            joins = """JOIN scan_project location_project ON location_project.id=scope.project_id
+                LEFT JOIN scan_project_media location_left ON location_left.project_id=scope.project_id
+                    AND location_left.media_id=d.left_media_id
+                LEFT JOIN scan_project_media location_right ON location_right.project_id=scope.project_id
+                    AND location_right.media_id=d.right_media_id"""
+        elif scope_type == "batch":
+            joins = """JOIN project_incremental_batch location_batch ON location_batch.id=scope.batch_id
+                JOIN scan_project location_project ON location_project.id=location_batch.project_id
+                LEFT JOIN scan_project_media location_left ON location_left.project_id=location_batch.project_id
+                    AND location_left.media_id=d.left_media_id
+                LEFT JOIN scan_project_media location_right ON location_right.project_id=location_batch.project_id
+                    AND location_right.media_id=d.right_media_id"""
+        else:
+            raise ValueError("duplicate scope must be project or batch")
+        left = "COALESCE(project_path(location_project.path,location_left.relative_path),l.path)"
+        right = "COALESCE(project_path(location_project.path,location_right.relative_path),r.path)"
+        return joins, left, right
+
     def list_duplicate_scopes(self, minimum_similarity: float = 0.0) -> dict[str, list[sqlite3.Row]]:
         with self.connect() as con:
             projects = list(con.execute("""SELECT p.id,p.name,p.path,
@@ -763,15 +960,17 @@ class Database:
                                  cursor: tuple[str, str, str] | None = None
                                  ) -> tuple[list[sqlite3.Row], int, str]:
         join = self._duplicate_scope_join(scope_type)
+        location_joins, left_path, right_path = self._duplicate_location_sql(scope_type)
         limit = max(1, min(int(limit), 1000))
         with self.connect() as con:
             snapshot = snapshot or str(con.execute(
                 "SELECT strftime('%Y-%m-%d %H:%M:%f','now')").fetchone()[0])
             scoped = f"""SELECT d.id,d.similarity,d.similarity_level,d.updated_at,
-                parent_folder(l.path) raw_left,parent_folder(r.path) raw_right
+                parent_folder({left_path}) raw_left,parent_folder({right_path}) raw_right
                 FROM duplicate_match d {join}
                 JOIN media_item l ON l.id=d.left_media_id
                 JOIN media_item r ON r.id=d.right_media_id
+                {location_joins}
                 WHERE d.updated_at<=? AND (d.similarity_level='exact' OR d.similarity>=?)"""
             canonical = """SELECT *,CASE WHEN raw_left<=raw_right THEN raw_left ELSE raw_right END left_folder,
                 CASE WHEN raw_left<=raw_right THEN raw_right ELSE raw_left END right_folder FROM scoped"""
@@ -795,12 +994,14 @@ class Database:
                                 minimum_similarity: float, left_folder: str,
                                 right_folder: str) -> list[int]:
         join = self._duplicate_scope_join(scope_type)
+        location_joins, left_path, right_path = self._duplicate_location_sql(scope_type)
         with self.connect() as con:
             rows = con.execute(f"""SELECT d.id FROM duplicate_match d {join}
                 JOIN media_item l ON l.id=d.left_media_id JOIN media_item r ON r.id=d.right_media_id
+                {location_joins}
                 WHERE (d.similarity_level='exact' OR d.similarity>=?) AND
-                ((parent_folder(l.path)=? AND parent_folder(r.path)=?) OR
-                 (parent_folder(l.path)=? AND parent_folder(r.path)=?))
+                ((parent_folder({left_path})=? AND parent_folder({right_path})=?) OR
+                 (parent_folder({left_path})=? AND parent_folder({right_path})=?))
                 ORDER BY d.updated_at DESC,d.id DESC""",
                 (scope_id, minimum_similarity, left_folder, right_folder,
                  right_folder, left_folder)).fetchall()
@@ -813,6 +1014,7 @@ class Database:
                                  cursor: tuple[str, int] | None = None
                                  ) -> tuple[list[sqlite3.Row], int, str]:
         join = self._duplicate_scope_join(scope_type)
+        location_joins, left_path, right_path = self._duplicate_location_sql(scope_type)
         limit = max(1, min(int(limit), 1000))
         with self.connect() as con:
             snapshot = snapshot or str(con.execute(
@@ -820,9 +1022,10 @@ class Database:
             base = f"""FROM duplicate_match d {join}
                 JOIN media_item l ON l.id=d.left_media_id
                 JOIN media_item r ON r.id=d.right_media_id
+                {location_joins}
                 WHERE d.updated_at<=? AND (d.similarity_level='exact' OR d.similarity>=?) AND
-                ((parent_folder(l.path)=? AND parent_folder(r.path)=?) OR
-                 (parent_folder(l.path)=? AND parent_folder(r.path)=?))"""
+                ((parent_folder({left_path})=? AND parent_folder({right_path})=?) OR
+                 (parent_folder({left_path})=? AND parent_folder({right_path})=?))"""
             params: list[Any] = [scope_id, snapshot, minimum_similarity, left_folder,
                                  right_folder, right_folder, left_folder]
             total = int(con.execute("SELECT COUNT(*) " + base, params).fetchone()[0])
@@ -865,3 +1068,50 @@ class Database:
             count = int(con.execute("SELECT COUNT(*) FROM scan_error").fetchone()[0])
             con.execute("DELETE FROM scan_error")
             return count
+
+    def delete_error_event(self, error_id: int) -> bool:
+        with self.transaction() as con:
+            return con.execute("DELETE FROM error_event WHERE id=?", (error_id,)).rowcount > 0
+
+    def clear_resolved_error_events(self) -> int:
+        with self.transaction() as con:
+            count = int(con.execute(
+                "SELECT COUNT(*) FROM error_event WHERE resolved=1").fetchone()[0])
+            con.execute("DELETE FROM error_event WHERE resolved=1")
+            return count
+
+    def list_error_events(self, limit: int = 500, *, category: str | None = None,
+                          resolved: bool | None = False, project_id: int | None = None,
+                          job_id: int | None = None) -> list[sqlite3.Row]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if category:
+            clauses.append("category=?"); params.append(category)
+        if resolved is not None:
+            clauses.append("resolved=?"); params.append(int(resolved))
+        if project_id is not None:
+            clauses.append("project_id=?"); params.append(project_id)
+        if job_id is not None:
+            clauses.append("scan_job_id=?"); params.append(job_id)
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        with self.connect() as con:
+            return list(con.execute("SELECT * FROM error_event" + where +
+                                    " ORDER BY created_at DESC,id DESC LIMIT ?",
+                                    (*params, min(max(1, limit), 2000))))
+
+    def set_error_resolved(self, error_id: int, resolved: bool = True) -> bool:
+        with self.transaction() as con:
+            return con.execute("""UPDATE error_event SET resolved=?,updated_at=CURRENT_TIMESTAMP
+                WHERE id=?""", (int(resolved), error_id)).rowcount > 0
+
+    def increment_error_retry(self, error_id: int, exc: BaseException | None = None) -> None:
+        with self.transaction() as con:
+            if exc is None:
+                con.execute("""UPDATE error_event SET retry_count=retry_count+1,
+                    last_occurred_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP WHERE id=?""",
+                    (error_id,))
+            else:
+                con.execute("""UPDATE error_event SET retry_count=retry_count+1,
+                    error_type=?,message=?,details=?,last_occurred_at=CURRENT_TIMESTAMP,
+                    updated_at=CURRENT_TIMESTAMP WHERE id=?""",
+                    (type(exc).__name__, str(exc), "".join(traceback.format_exception(exc)), error_id))
