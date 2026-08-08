@@ -335,7 +335,7 @@ function duplicateDetailHtml() {
   return `<div class="preview-grid"><div class="preview-card"><div class="preview-media">${media('A')}</div><div class="preview-path"><b>文件 A</b><br>${esc(detail.left_path)}</div></div><div class="preview-card"><div class="preview-media">${media('B')}</div><div class="preview-path"><b>文件 B</b><br>${esc(detail.right_path)}</div></div></div><div class="match-metrics"><b>${(detail.similarity*100).toFixed(1)}% · ${esc(detail.similarity_level)} · ${esc(detail.duplicate_type)}</b><br>${esc(detail.evidence)}<br>${metric.map(esc).join('　|　')}</div>`;
 }
 
-function fitPreviewMedia(element){const box=element&&element.parentElement;if(!box)return;const sourceWidth=Number(element.naturalWidth||element.videoWidth||0),sourceHeight=Number(element.naturalHeight||element.videoHeight||0),availableWidth=box.clientWidth,availableHeight=box.clientHeight;if(!sourceWidth||!sourceHeight||!availableWidth||!availableHeight)return;const scale=Math.min(availableWidth/sourceWidth,availableHeight/sourceHeight),width=Math.max(1,Math.floor(sourceWidth*scale)),height=Math.max(1,Math.floor(sourceHeight*scale));element.style.setProperty('width',`${width}px`,'important');element.style.setProperty('height',`${height}px`,'important');}
+function fitPreviewMedia(element){const box=element&&element.parentElement;if(!box)return;const sourceWidth=Number(element.naturalWidth||element.videoWidth||0),sourceHeight=Number(element.naturalHeight||element.videoHeight||0),availableWidth=box.clientWidth,availableHeight=box.clientHeight;if(!sourceWidth||!sourceHeight||!availableWidth||!availableHeight)return;const scale=Math.min(availableWidth/sourceWidth,availableHeight/sourceHeight),width=Math.max(1,Math.floor(sourceWidth*scale)),height=Math.max(1,Math.floor(sourceHeight*scale));element.style.setProperty('width',`${width}px`,'important');element.style.setProperty('height',`${height}px`,'important');element.style.setProperty('object-fit','contain','important');}
 function fitAllPreviewMedia(){document.querySelectorAll('.duplicate-inspector .preview-media>img,.duplicate-inspector .preview-media>video').forEach(fitPreviewMedia);}
 window.addEventListener('resize',()=>requestAnimationFrame(fitAllPreviewMedia));
 
@@ -425,7 +425,10 @@ function morphNode(current, next) {
     if (current.nodeValue !== next.nodeValue) current.nodeValue = next.nodeValue;
     return current;
   }
+  const preservePreviewFit = current.nodeType === 1 && typeof current.matches === 'function' &&
+    current.matches('.duplicate-inspector .preview-media>img,.duplicate-inspector .preview-media>video');
   [...current.attributes].forEach(attribute => {
+    if (preservePreviewFit && attribute.name === 'style') return;
     if (!next.hasAttribute(attribute.name)) current.removeAttribute(attribute.name);
   });
   [...next.attributes].forEach(attribute => {
@@ -467,7 +470,14 @@ async function render(options = {}) {
     if (revision !== state.renderRevision || targetPage !== state.page) return;
     updateContentSmoothly(html, pageChanged);
     state.renderedPage = targetPage;
-    if (targetPage === 'duplicates') syncAllGroupCheckboxes();
+    if (targetPage === 'duplicates') {
+      syncAllGroupCheckboxes();
+      // morphNode intentionally removes attributes absent from the fresh HTML.
+      // Re-apply the same measured fit used while resizing after every live
+      // refresh, otherwise an already-loaded image can lose its inline size
+      // without firing another load event.
+      requestAnimationFrame(fitAllPreviewMedia);
+    }
     if (targetPage === 'settings') renderClientConnectionPanel();
   } catch (error) {
     if (revision === state.renderRevision && targetPage === state.page)

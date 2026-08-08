@@ -151,6 +151,8 @@ def test_web_live_updates_use_sse_without_periodic_full_page_repaint() -> None:
     assert "object-fit:contain" in stylesheet
     assert "function fitPreviewMedia" in script
     assert "Math.min(availableWidth/sourceWidth,availableHeight/sourceHeight)" in script
+    assert "requestAnimationFrame(fitAllPreviewMedia)" in script
+    assert "preservePreviewFit && attribute.name === 'style'" in script
     assert "window.addEventListener('resize'" in script
     assert "document.body.dataset.page = targetPage" in script
     assert 'body[data-page="duplicates"] main' in stylesheet
