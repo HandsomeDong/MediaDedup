@@ -67,6 +67,21 @@ def _normalized_rgb(image: Image.Image, max_side: int) -> tuple[np.ndarray, int,
     return np.asarray(image, dtype=np.uint8), width, height
 
 
+def decode_jpeg_bytes(raw: bytes, flags: int = cv2.IMREAD_COLOR) -> np.ndarray | None:
+    """Decode JPEG bytes, repairing a missing EOI marker in memory if needed."""
+    try:
+        decoded = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), flags)
+    except cv2.error:
+        decoded = None
+    if decoded is not None or not raw.startswith(b"\xff\xd8") or raw.endswith(b"\xff\xd9"):
+        return decoded
+    repaired_raw = raw + b"\xff\xd9"
+    try:
+        return cv2.imdecode(np.frombuffer(repaired_raw, dtype=np.uint8), flags)
+    except cv2.error:
+        return None
+
+
 def _load_normalized_image(path: Path, max_side: int) -> tuple[np.ndarray, int, int, bool, bool]:
     # Reading bytes first avoids narrow-path issues in native Windows codecs.
     with path.open("rb") as handle:
@@ -84,13 +99,7 @@ def _load_normalized_image(path: Path, max_side: int) -> tuple[np.ndarray, int, 
         if "truncated" not in str(exc).lower():
             raise
         flags = cv2.IMREAD_COLOR | getattr(cv2, "IMREAD_IGNORE_ORIENTATION", 0)
-        bgr = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), flags)
-        # Newer OpenCV builds can reject a recoverable JPEG solely because its
-        # end-of-image marker is missing.  Retry with a repaired in-memory copy;
-        # never alter the source file on disk.
-        if bgr is None and raw.startswith(b"\xff\xd8") and not raw.endswith(b"\xff\xd9"):
-            repaired_raw = raw + b"\xff\xd9"
-            bgr = cv2.imdecode(np.frombuffer(repaired_raw, dtype=np.uint8), flags)
+        bgr = decode_jpeg_bytes(raw, flags)
         if bgr is None:
             raise exc
         with Image.open(io.BytesIO(raw)) as metadata:

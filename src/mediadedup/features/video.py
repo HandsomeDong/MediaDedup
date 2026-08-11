@@ -13,6 +13,7 @@ import cv2
 import numpy as np
 
 from .hashing import dhash, phash
+from .image import decode_jpeg_bytes
 
 FEATURE_VERSION = 2
 
@@ -124,10 +125,7 @@ def _frame_at(ffmpeg: str, path: Path, timestamp_ms: int) -> np.ndarray:
                    "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"], timeout=60)
     if not result.stdout:
         raise ValueError(f"FFmpeg 在 {timestamp_ms}ms 没有输出视频帧")
-    try:
-        frame = cv2.imdecode(np.frombuffer(result.stdout, dtype=np.uint8), cv2.IMREAD_COLOR)
-    except cv2.error as exc:
-        raise ValueError(f"无法解码 {timestamp_ms}ms 视频帧") from exc
+    frame = decode_jpeg_bytes(result.stdout)
     if frame is None:
         raise ValueError(f"无法解码 {timestamp_ms}ms 视频帧")
     return frame
