@@ -17,7 +17,7 @@ def image_quality(path: Path, feature: ImageFeatures) -> dict[str, float | int |
     compression_score = float(np.clip(bytes_per_pixel / 1.5, 0, 1))
     return {"sharpness": sharpness, "compression_score": compression_score,
             "black_border_ratio": feature.black_border_ratio, "watermark_score": 0.0,
-            "is_corrupt": 0}
+            "is_corrupt": int(feature.is_corrupt)}
 
 
 def video_quality(metadata: dict[str, object], feature: VideoFeatures) -> dict[str, float | int | None]:

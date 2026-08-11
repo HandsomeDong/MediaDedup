@@ -36,6 +36,25 @@ def _seed_scoped_matches(tmp_path: Path, count: int = 2505):
     return services, project_id
 
 
+def _add_scoped_video_match(services, project_id: int, root: Path) -> None:
+    with services.database.transaction() as con:
+        root_id = int(con.execute("SELECT root_id FROM scan_project WHERE id=?", (project_id,)).fetchone()[0])
+        job_id = int(con.execute("SELECT id FROM scan_job WHERE project_id=?", (project_id,)).fetchone()[0])
+        ids = []
+        for name in ("left.mp4", "right.mp4"):
+            path = root / "Videos" / name
+            con.execute("""INSERT INTO media_item(root_id,path,normalized_path,media_type,extension,scan_status)
+                VALUES (?,?,?,?,?,'featured')""", (root_id, str(path), normalize_path(path), "video", ".mp4"))
+            ids.append(int(con.execute("SELECT last_insert_rowid()").fetchone()[0]))
+        con.execute("""INSERT INTO duplicate_match
+            (left_media_id,right_media_id,similarity,similarity_level,duplicate_type,evidence)
+            VALUES (?,?,?,?,?,?)""", (*ids, .96, "same_source", "transcode", "video row"))
+        match_id = int(con.execute("SELECT last_insert_rowid()").fetchone()[0])
+        con.execute("""INSERT INTO project_duplicate_match
+            (project_id,duplicate_match_id,source_job_id,source_kind) VALUES (?,?,?,'project_full')""",
+            (project_id, match_id, job_id))
+
+
 def test_scoped_duplicate_keyset_pages_are_complete_and_stable(tmp_path: Path) -> None:
     services, project_id = _seed_scoped_matches(tmp_path)
     client = TestClient(create_api_app(services))
@@ -53,6 +72,29 @@ def test_scoped_duplicate_keyset_pages_are_complete_and_stable(tmp_path: Path) -
     assert third["has_more"] is False
     assert len(ids) == len(set(ids)) == 2505
     assert ids == sorted(ids, reverse=True)
+
+
+def test_default_page_size_is_100_and_media_type_filter_is_server_side(tmp_path: Path) -> None:
+    services, project_id = _seed_scoped_matches(tmp_path, 150)
+    root = Path(services.database.get_project(project_id)["path"])
+    _add_scoped_video_match(services, project_id, root)
+    client = TestClient(create_api_app(services))
+    base = {"scope_type": "project", "scope_id": project_id}
+
+    first = client.get("/api/v1/duplicate-results", params=base).json()
+    images = client.get("/api/v1/duplicate-results", params={**base, "media_type": "image"}).json()
+    videos = client.get("/api/v1/duplicate-results", params={**base, "media_type": "video"}).json()
+
+    assert len(first["items"]) == first["loaded_count"] == 100
+    assert first["total_count"] == 151 and first["has_more"] is True
+    assert images["total_count"] == 150 and {item["media_type"] for item in images["items"]} == {"image"}
+    assert videos["total_count"] == 1 and videos["items"][0]["media_type"] == "video"
+
+    video_groups = client.get(
+        "/api/v1/duplicate-folder-groups", params={**base, "media_type": "video"}
+    ).json()
+    assert video_groups["total_count"] == 1
+    assert video_groups["items"][0]["media_type"] == "video"
 
 
 def test_folder_groups_are_server_aggregated_and_scope_clear_isolated(tmp_path: Path) -> None:

@@ -264,11 +264,12 @@ def create_api_app(services: ApplicationServices | None = None, *, data_root: Pa
         return StreamingResponse(stream(), media_type="text/event-stream")
 
     @app.get("/api/v1/duplicates")
-    def duplicates(limit: int = Query(200, ge=1, le=1000), minimum_similarity: float | None = None,
-                   view: str = "raw"):
+    def duplicates(limit: int = Query(100, ge=1, le=1000), minimum_similarity: float | None = None,
+                   view: str = "raw",
+                   media_type: str = Query("all", pattern="^(all|image|video)$")):
         if view == "grouped":
-            return services.results.grouped_duplicates(limit, minimum_similarity)
-        return services.results.duplicates(limit, minimum_similarity)
+            return services.results.grouped_duplicates(limit, minimum_similarity, media_type)
+        return services.results.duplicates(limit, minimum_similarity, media_type)
 
     @app.get("/api/v1/duplicate-scopes")
     def duplicate_scopes(minimum_similarity: float | None = Query(default=None, ge=0, le=1)):
@@ -277,14 +278,16 @@ def create_api_app(services: ApplicationServices | None = None, *, data_root: Pa
     @app.get("/api/v1/duplicate-results")
     def duplicate_results(scope_type: str = Query(pattern="^(project|batch)$"),
                           scope_id: int = Query(gt=0),
-                          limit: int = Query(1000, ge=1, le=1000),
+                          limit: int = Query(100, ge=1, le=1000),
                           minimum_similarity: float | None = Query(default=None, ge=0, le=1),
+                          media_type: str = Query("all", pattern="^(all|image|video)$"),
                           snapshot: str | None = None, cursor: str | None = None,
                           loaded_before: int = Query(0, ge=0)):
         try:
             return services.results.duplicate_page(
                 scope_type, scope_id, limit=limit, minimum_similarity=minimum_similarity,
-                snapshot=snapshot, cursor=cursor, loaded_before=loaded_before)
+                snapshot=snapshot, cursor=cursor, loaded_before=loaded_before,
+                media_type=media_type)
         except BaseException as exc:
             raise _translate_error(exc) from exc
 
@@ -298,14 +301,16 @@ def create_api_app(services: ApplicationServices | None = None, *, data_root: Pa
     @app.get("/api/v1/duplicate-folder-groups")
     def duplicate_folder_groups(scope_type: str = Query(pattern="^(project|batch)$"),
                                 scope_id: int = Query(gt=0),
-                                limit: int = Query(200, ge=1, le=1000),
+                                limit: int = Query(100, ge=1, le=1000),
                                 minimum_similarity: float | None = Query(default=None, ge=0, le=1),
+                                media_type: str = Query("all", pattern="^(all|image|video)$"),
                                 snapshot: str | None = None, cursor: str | None = None,
                                 loaded_before: int = Query(0, ge=0)):
         try:
             return services.results.duplicate_folder_groups(
                 scope_type, scope_id, limit=limit, minimum_similarity=minimum_similarity,
-                snapshot=snapshot, cursor=cursor, loaded_before=loaded_before)
+                snapshot=snapshot, cursor=cursor, loaded_before=loaded_before,
+                media_type=media_type)
         except BaseException as exc:
             raise _translate_error(exc) from exc
 
@@ -313,15 +318,16 @@ def create_api_app(services: ApplicationServices | None = None, *, data_root: Pa
     def duplicate_folder_group_items(group_key: str,
                                      scope_type: str = Query(pattern="^(project|batch)$"),
                                      scope_id: int = Query(gt=0),
-                                     limit: int = Query(1000, ge=1, le=1000),
+                                     limit: int = Query(100, ge=1, le=1000),
                                      minimum_similarity: float | None = Query(default=None, ge=0, le=1),
+                                     media_type: str = Query("all", pattern="^(all|image|video)$"),
                                      snapshot: str | None = None, cursor: str | None = None,
                                      loaded_before: int = Query(0, ge=0)):
         try:
             return services.results.duplicate_folder_items(
                 scope_type, scope_id, group_key, limit=limit,
                 minimum_similarity=minimum_similarity, snapshot=snapshot,
-                cursor=cursor, loaded_before=loaded_before)
+                cursor=cursor, loaded_before=loaded_before, media_type=media_type)
         except BaseException as exc:
             raise _translate_error(exc) from exc
 
@@ -332,7 +338,7 @@ def create_api_app(services: ApplicationServices | None = None, *, data_root: Pa
             ids: set[int] = set()
             for key in body.group_keys:
                 ids.update(services.results.duplicate_folder_ids(
-                    body.scope_type, body.scope_id, key, minimum_similarity))
+                    body.scope_type, body.scope_id, key, minimum_similarity, body.media_type))
             return {"ids": sorted(ids), "count": len(ids)}
         except BaseException as exc:
             raise _translate_error(exc) from exc

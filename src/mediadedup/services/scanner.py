@@ -669,15 +669,19 @@ class ScanService:
         if not paths:
             raise ValueError("该任务没有可重试的扫描错误")
         retry_job_id = self.incremental_scan(paths)
-        new_failures = self.db.list_error_events(1, category="scan", resolved=False,
+        new_failures = self.db.list_error_events(2000, category="scan", resolved=False,
                                                  job_id=retry_job_id)
+        failed_paths = {
+            normalize_path(path)
+            for row in new_failures
+            if (path := self.db.resolve_error_event_path(row)) is not None
+        }
         for row in retryable:
             error_id = int(row["id"])
-            if new_failures:
-                self.db.increment_error_retry(error_id)
-            else:
-                self.db.increment_error_retry(error_id)
-                self.db.set_error_resolved(error_id, True)
+            self.db.increment_error_retry(error_id)
+            path = self.db.resolve_error_event_path(row)
+            if path is not None and normalize_path(path) not in failed_paths:
+                self.db.delete_error_event(error_id)
         return retry_job_id
 
     def _resume_feature_job(self, row, batch,

@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import io
 from pathlib import Path
+
+from PIL import Image
 
 from mediadedup.models import MediaType
 from mediadedup.services.inventory import (SQLITE_INTEGER_MAX, enumerate_files, inspect_file,
@@ -20,6 +23,18 @@ def test_inventory_counts_and_unreadable(source_image: Path, tmp_path: Path) -> 
 def test_missing_file_is_unreadable(tmp_path: Path) -> None:
     item = inspect_file(tmp_path / "moved while scanning.jpg")
     assert not item.readable and item.media_type is MediaType.IMAGE
+
+
+def test_inventory_accepts_recoverable_truncated_jpeg(tmp_path: Path) -> None:
+    encoded = io.BytesIO()
+    Image.new("RGB", (96, 64), "#52739a").save(encoded, "JPEG", quality=90)
+    path = tmp_path / "truncated.jpg"
+    path.write_bytes(encoded.getvalue()[:-10])
+
+    item = inspect_file(path)
+
+    assert item.readable is True
+    assert (item.width, item.height) == (96, 64)
 
 
 def test_filesystem_integers_are_safe_for_sqlite() -> None:

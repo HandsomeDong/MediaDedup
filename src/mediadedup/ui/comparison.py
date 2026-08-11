@@ -8,6 +8,13 @@ from tkinter import messagebox, ttk
 
 from PIL import Image, ImageOps, ImageTk
 
+from mediadedup.features.image import load_normalized_image
+
+
+def load_comparison_image(path: Path | str) -> Image.Image:
+    rgb, _width, _height, _animated = load_normalized_image(Path(path), max_side=4096)
+    return Image.fromarray(rgb)
+
 
 def format_time(milliseconds: int | None) -> str:
     seconds = max(0, int(milliseconds or 0)) // 1000
@@ -17,8 +24,8 @@ def format_time(milliseconds: int | None) -> str:
 class ImageCompareDialog:
     def __init__(self, parent: tk.Widget, detail) -> None:
         self.window = tk.Toplevel(parent); self.window.title("图片并排与重叠对比"); self.window.geometry("1120x760")
-        self.left = ImageOps.exif_transpose(Image.open(detail["left_path"])).convert("RGB")
-        self.right = ImageOps.exif_transpose(Image.open(detail["right_path"])).convert("RGB")
+        self.left = load_comparison_image(detail["left_path"])
+        self.right = load_comparison_image(detail["right_path"])
         self.photos: list[ImageTk.PhotoImage] = []
         top = ttk.Frame(self.window, padding=10); top.pack(fill="both", expand=True)
         pair = ttk.Frame(top); pair.pack(fill="both", expand=True)

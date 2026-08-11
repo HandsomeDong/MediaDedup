@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import io
 import shutil
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from PIL import Image
@@ -21,6 +23,56 @@ def test_thumbnail_cache_creates_two_distinct_image_privacy_variants(source_imag
     assert blurred.exists() and clear.exists() and blurred != clear
     with Image.open(clear) as image:
         assert image.width <= 160 and image.height <= 120
+
+
+def test_thumbnail_cache_recovers_truncated_jpeg(tmp_path: Path) -> None:
+    encoded = io.BytesIO()
+    Image.new("RGB", (96, 64), "#52739a").save(encoded, "JPEG", quality=90)
+    source = tmp_path / "truncated.jpg"
+    source.write_bytes(encoded.getvalue()[:-10])
+
+    thumbnail = ThumbnailCache(tmp_path / "thumbs", 4).get(
+        source, size=(160, 120), blurred=False,
+    )
+
+    with Image.open(thumbnail) as image:
+        assert image.format == "JPEG" and image.size == (96, 64)
+
+
+def test_thumbnail_cache_applies_exif_orientation_without_reserializing_metadata(tmp_path: Path) -> None:
+    source = tmp_path / "oriented.jpg"
+    exif = Image.Exif()
+    exif[274] = 6
+    Image.new("RGB", (80, 40), "#52739a").save(source, exif=exif)
+
+    thumbnail = ThumbnailCache(tmp_path / "thumbs", 4).get(
+        source, size=(160, 120), blurred=False,
+    )
+
+    with Image.open(thumbnail) as image:
+        assert image.size == (40, 80)
+
+
+def test_video_thumbnail_retries_a_nearby_timestamp_when_frame_is_empty(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    source = tmp_path / "video.mp4"
+    source.write_bytes(b"placeholder")
+    cache = ThumbnailCache(tmp_path / "thumbs", 4)
+    timestamps: list[str] = []
+
+    def fake_run(command, **_kwargs):
+        timestamps.append(command[command.index("-ss") + 1])
+        if len(timestamps) == 2:
+            Image.new("RGB", (32, 24), "#52739a").save(command[-1], "JPEG")
+        return SimpleNamespace(returncode=0, stderr=b"")
+
+    monkeypatch.setattr("mediadedup.services.thumbnails.shutil.which", lambda _name: "ffmpeg")
+    monkeypatch.setattr("mediadedup.services.thumbnails.subprocess.run", fake_run)
+
+    frame = cache._extract_video_frame(source, (160, 120), 1500)
+
+    assert frame.exists()
+    assert timestamps == ["1.500", "0.500"]
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="FFmpeg unavailable")

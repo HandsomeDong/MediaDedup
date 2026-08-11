@@ -872,15 +872,28 @@ class Database:
             con.execute("DELETE FROM duplicate_match")
             return count
 
-    def list_matches(self, limit: int = 500, minimum_similarity: float = 0.0) -> list[sqlite3.Row]:
+    @staticmethod
+    def _duplicate_media_filter(media_type: str) -> str:
+        if media_type == "all":
+            return ""
+        if media_type == "video":
+            return " AND (l.media_type='video' OR r.media_type='video')"
+        if media_type == "image":
+            return " AND l.media_type IN ('image','animated') AND r.media_type IN ('image','animated')"
+        raise ValueError("重复结果媒体类型必须是 all、image 或 video")
+
+    def list_matches(self, limit: int = 500, minimum_similarity: float = 0.0,
+                     media_type: str = "all") -> list[sqlite3.Row]:
+        media_filter = self._duplicate_media_filter(media_type)
         with self.connect() as con:
             return list(con.execute(
                 """SELECT d.*, l.path left_path, l.file_size left_size, l.width left_width, l.height left_height,
-                l.duration_ms left_duration, r.path right_path, r.file_size right_size, r.width right_width,
-                r.height right_height, r.duration_ms right_duration FROM duplicate_match d
+                l.duration_ms left_duration,l.media_type left_type,
+                r.path right_path,r.file_size right_size,r.width right_width,
+                r.height right_height,r.duration_ms right_duration,r.media_type right_type FROM duplicate_match d
                 JOIN media_item l ON l.id=d.left_media_id JOIN media_item r ON r.id=d.right_media_id
-                WHERE d.similarity_level='exact' OR d.similarity>=?
-                ORDER BY d.updated_at DESC,d.id DESC LIMIT ?""", (minimum_similarity, limit)))
+                WHERE (d.similarity_level='exact' OR d.similarity>=?)""" + media_filter +
+                " ORDER BY d.updated_at DESC,d.id DESC LIMIT ?", (minimum_similarity, limit)))
 
     @staticmethod
     def _duplicate_scope_join(scope_type: str) -> str:
@@ -932,8 +945,10 @@ class Database:
 
     def scoped_match_page(self, scope_type: str, scope_id: int, minimum_similarity: float,
                           limit: int, snapshot: str | None = None,
-                          cursor: tuple[str, int] | None = None) -> tuple[list[sqlite3.Row], int, str]:
+                          cursor: tuple[str, int] | None = None,
+                          media_type: str = "all") -> tuple[list[sqlite3.Row], int, str]:
         join = self._duplicate_scope_join(scope_type)
+        media_filter = self._duplicate_media_filter(media_type)
         limit = max(1, min(int(limit), 1000))
         with self.connect() as con:
             snapshot = snapshot or str(con.execute(
@@ -941,7 +956,7 @@ class Database:
             base = f"""FROM duplicate_match d {join}
                 JOIN media_item l ON l.id=d.left_media_id
                 JOIN media_item r ON r.id=d.right_media_id
-                WHERE d.updated_at<=? AND (d.similarity_level='exact' OR d.similarity>=?)"""
+                WHERE d.updated_at<=? AND (d.similarity_level='exact' OR d.similarity>=?)""" + media_filter
             params: list[Any] = [scope_id, snapshot, minimum_similarity]
             total = int(con.execute("SELECT COUNT(*) " + base, params).fetchone()[0])
             cursor_sql = ""
@@ -949,33 +964,37 @@ class Database:
                 cursor_sql = " AND (d.updated_at<? OR (d.updated_at=? AND d.id<?))"
                 params.extend((cursor[0], cursor[0], cursor[1]))
             rows = list(con.execute("""SELECT d.*,l.path left_path,l.file_size left_size,
-                l.width left_width,l.height left_height,l.duration_ms left_duration,
+                l.width left_width,l.height left_height,l.duration_ms left_duration,l.media_type left_type,
                 r.path right_path,r.file_size right_size,r.width right_width,
-                r.height right_height,r.duration_ms right_duration """ + base + cursor_sql +
+                r.height right_height,r.duration_ms right_duration,r.media_type right_type """ + base + cursor_sql +
                 " ORDER BY d.updated_at DESC,d.id DESC LIMIT ?", (*params, limit)))
         return rows, total, snapshot
 
     def scoped_folder_group_page(self, scope_type: str, scope_id: int, minimum_similarity: float,
                                  limit: int, snapshot: str | None = None,
-                                 cursor: tuple[str, str, str] | None = None
+                                 cursor: tuple[str, str, str] | None = None,
+                                 media_type: str = "all"
                                  ) -> tuple[list[sqlite3.Row], int, str]:
         join = self._duplicate_scope_join(scope_type)
         location_joins, left_path, right_path = self._duplicate_location_sql(scope_type)
+        media_filter = self._duplicate_media_filter(media_type)
         limit = max(1, min(int(limit), 1000))
         with self.connect() as con:
             snapshot = snapshot or str(con.execute(
                 "SELECT strftime('%Y-%m-%d %H:%M:%f','now')").fetchone()[0])
             scoped = f"""SELECT d.id,d.similarity,d.similarity_level,d.updated_at,
+                CASE WHEN l.media_type='video' OR r.media_type='video' THEN 'video' ELSE 'image' END media_type,
                 parent_folder({left_path}) raw_left,parent_folder({right_path}) raw_right
                 FROM duplicate_match d {join}
                 JOIN media_item l ON l.id=d.left_media_id
                 JOIN media_item r ON r.id=d.right_media_id
                 {location_joins}
-                WHERE d.updated_at<=? AND (d.similarity_level='exact' OR d.similarity>=?)"""
+                WHERE d.updated_at<=? AND (d.similarity_level='exact' OR d.similarity>=?)""" + media_filter
             canonical = """SELECT *,CASE WHEN raw_left<=raw_right THEN raw_left ELSE raw_right END left_folder,
                 CASE WHEN raw_left<=raw_right THEN raw_right ELSE raw_left END right_folder FROM scoped"""
             grouped = """SELECT left_folder,right_folder,COUNT(*) item_count,MAX(similarity) highest_similarity,
-                MAX(updated_at) newest_at,GROUP_CONCAT(DISTINCT similarity_level) levels
+                MAX(updated_at) newest_at,GROUP_CONCAT(DISTINCT similarity_level) levels,
+                GROUP_CONCAT(DISTINCT media_type) media_types
                 FROM canonical GROUP BY left_folder,right_folder"""
             params: list[Any] = [scope_id, snapshot, minimum_similarity]
             ctes = f"WITH scoped AS ({scoped}),canonical AS ({canonical}),groups AS ({grouped}) "
@@ -992,16 +1011,17 @@ class Database:
 
     def scoped_folder_match_ids(self, scope_type: str, scope_id: int,
                                 minimum_similarity: float, left_folder: str,
-                                right_folder: str) -> list[int]:
+                                right_folder: str, media_type: str = "all") -> list[int]:
         join = self._duplicate_scope_join(scope_type)
         location_joins, left_path, right_path = self._duplicate_location_sql(scope_type)
+        media_filter = self._duplicate_media_filter(media_type)
         with self.connect() as con:
             rows = con.execute(f"""SELECT d.id FROM duplicate_match d {join}
                 JOIN media_item l ON l.id=d.left_media_id JOIN media_item r ON r.id=d.right_media_id
                 {location_joins}
                 WHERE (d.similarity_level='exact' OR d.similarity>=?) AND
                 ((parent_folder({left_path})=? AND parent_folder({right_path})=?) OR
-                 (parent_folder({left_path})=? AND parent_folder({right_path})=?))
+                 (parent_folder({left_path})=? AND parent_folder({right_path})=?))""" + media_filter + """
                 ORDER BY d.updated_at DESC,d.id DESC""",
                 (scope_id, minimum_similarity, left_folder, right_folder,
                  right_folder, left_folder)).fetchall()
@@ -1011,10 +1031,12 @@ class Database:
                                  minimum_similarity: float, left_folder: str,
                                  right_folder: str, limit: int,
                                  snapshot: str | None = None,
-                                 cursor: tuple[str, int] | None = None
+                                 cursor: tuple[str, int] | None = None,
+                                 media_type: str = "all"
                                  ) -> tuple[list[sqlite3.Row], int, str]:
         join = self._duplicate_scope_join(scope_type)
         location_joins, left_path, right_path = self._duplicate_location_sql(scope_type)
+        media_filter = self._duplicate_media_filter(media_type)
         limit = max(1, min(int(limit), 1000))
         with self.connect() as con:
             snapshot = snapshot or str(con.execute(
@@ -1025,7 +1047,7 @@ class Database:
                 {location_joins}
                 WHERE d.updated_at<=? AND (d.similarity_level='exact' OR d.similarity>=?) AND
                 ((parent_folder({left_path})=? AND parent_folder({right_path})=?) OR
-                 (parent_folder({left_path})=? AND parent_folder({right_path})=?))"""
+                 (parent_folder({left_path})=? AND parent_folder({right_path})=?))""" + media_filter
             params: list[Any] = [scope_id, snapshot, minimum_similarity, left_folder,
                                  right_folder, right_folder, left_folder]
             total = int(con.execute("SELECT COUNT(*) " + base, params).fetchone()[0])
@@ -1034,9 +1056,9 @@ class Database:
                 cursor_sql = " AND (d.updated_at<? OR (d.updated_at=? AND d.id<?))"
                 params.extend((cursor[0], cursor[0], cursor[1]))
             rows = list(con.execute("""SELECT d.*,l.path left_path,l.file_size left_size,
-                l.width left_width,l.height left_height,l.duration_ms left_duration,
+                l.width left_width,l.height left_height,l.duration_ms left_duration,l.media_type left_type,
                 r.path right_path,r.file_size right_size,r.width right_width,
-                r.height right_height,r.duration_ms right_duration """ + base + cursor_sql +
+                r.height right_height,r.duration_ms right_duration,r.media_type right_type """ + base + cursor_sql +
                 " ORDER BY d.updated_at DESC,d.id DESC LIMIT ?", (*params, limit)))
         return rows, total, snapshot
 

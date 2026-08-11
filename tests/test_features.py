@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import shutil
 from pathlib import Path
 
@@ -7,6 +8,7 @@ from PIL import Image, ImageOps
 
 from mediadedup.features.hashing import hamming
 from mediadedup.features.image import extract_image_features
+from mediadedup.features.local_image import prepare_local_features
 from mediadedup.features.signatures import full_hash, quick_signature
 
 
@@ -52,8 +54,42 @@ def test_chinese_and_space_path(source_image: Path, tmp_path: Path) -> None:
     assert extract_image_features(target).width == 640
 
 
+def test_exif_orientation_does_not_require_metadata_reserialization(tmp_path: Path) -> None:
+    path = tmp_path / "带方向.jpg"
+    exif = Image.Exif()
+    exif[274] = 6
+    Image.new("RGB", (80, 40), "#52739a").save(path, exif=exif)
+
+    feature = extract_image_features(path)
+
+    assert (feature.width, feature.height) == (40, 80)
+    assert feature.is_corrupt is False
+
+
+def test_truncated_jpeg_uses_recoverable_decoder_and_is_marked_corrupt(tmp_path: Path) -> None:
+    encoded = io.BytesIO()
+    Image.new("RGB", (96, 64), "#52739a").save(encoded, "JPEG", quality=90)
+    path = tmp_path / "尾部截断.jpg"
+    path.write_bytes(encoded.getvalue()[:-10])
+
+    feature = extract_image_features(path)
+
+    assert (feature.width, feature.height) == (96, 64)
+    assert feature.is_corrupt is True
+
+
+def test_local_verification_preparation_recovers_truncated_jpeg(tmp_path: Path, config) -> None:
+    encoded = io.BytesIO()
+    Image.new("RGB", (96, 64), "#52739a").save(encoded, "JPEG", quality=90)
+    path = tmp_path / "truncated-local.jpg"
+    path.write_bytes(encoded.getvalue()[:-10])
+
+    prepared = prepare_local_features(path, config.matching)
+
+    assert prepared.gray.shape == (64, 96)
+
+
 def test_corrupt_image_raises(tmp_path: Path) -> None:
     path = tmp_path / "损坏.jpg"; path.write_bytes(b"not an image")
     import pytest
     with pytest.raises(Exception): extract_image_features(path)
-

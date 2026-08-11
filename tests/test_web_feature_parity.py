@@ -183,7 +183,12 @@ def test_web_live_updates_use_sse_without_periodic_full_page_repaint() -> None:
     assert "new AbortController()" in script
     assert "重试加载" in script
     assert "loaded_before=" in script
-    assert "limit=1000" in script
+    assert "limit=100" in script
+    assert "duplicateMediaType: 'all'" in script
+    assert "media_type=${state.duplicateMediaType}" in script
+    assert "id=\"server-address\"" in index
+    assert "testClientServer(this.dataset.url)" in script
+    assert "switchClientServer(this.dataset.url)" in script
     assert "/duplicate-scopes" in script
     assert "if str(row[\"mode\"]) == \"compare\"" not in script
     assert "这里只展示一次性外部增量查重任务" in script

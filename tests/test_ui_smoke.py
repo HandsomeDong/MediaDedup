@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 from mediadedup.models import InventoryItem, MediaType
 from mediadedup.platform import normalize_path
+from mediadedup.ui.comparison import load_comparison_image
 from mediadedup.ui.tk_main_window import (MainWindow, TaskPage, format_local_timestamp,
                                           folder_pair_key, format_size,
                                           group_matches_by_folder, listbox_hit_index,
@@ -21,6 +22,19 @@ def test_tk_ui_module_loads_in_current_environment() -> None:
     assert project_state_text("scanning") == "扫描中"
     assert project_state_text("paused") == "已暂停"
     assert format_local_timestamp("2026-08-04 15:54:14", timezone(timedelta(hours=8))) == "2026-08-04 23:54:14"
+
+
+def test_comparison_image_loader_applies_exif_orientation(tmp_path: Path) -> None:
+    from PIL import Image
+
+    path = tmp_path / "oriented.jpg"
+    exif = Image.Exif()
+    exif[274] = 6
+    Image.new("RGB", (80, 40), "#52739a").save(path, exif=exif)
+
+    image = load_comparison_image(path)
+
+    assert image.size == (40, 80)
 
 
 def test_similarity_commit_refreshes_existing_dashboard_method() -> None:

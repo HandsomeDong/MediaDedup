@@ -6,6 +6,7 @@ from typing import Callable, Iterable, Iterator
 
 from PIL import Image
 
+from mediadedup.features.image import load_normalized_image
 from mediadedup.features.video import probe_video
 from mediadedup.models import InventoryItem, InventorySummary, MediaType
 from mediadedup.platform import get_file_identity, normalize_path
@@ -91,9 +92,7 @@ def inspect_file(path: Path) -> InventoryItem:
                              sqlite_integer(stat.st_size), sqlite_integer(stat.st_mtime_ns),
                              sqlite_integer(stat.st_ctime_ns), volume, identity)
         if media_type in {MediaType.IMAGE, MediaType.ANIMATED}:
-            with Image.open(path) as image:
-                item.width, item.height = image.size
-                image.verify()
+            _rgb, item.width, item.height, _animated = load_normalized_image(path, max_side=1)
         elif media_type is MediaType.VIDEO:
             metadata = probe_video(path)
             for name in ("width", "height", "duration_ms", "fps", "bitrate", "codec"):

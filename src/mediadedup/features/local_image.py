@@ -1,15 +1,14 @@
 from __future__ import annotations
 
-import io
 import math
 from dataclasses import dataclass
 from pathlib import Path
 
 import cv2
 import numpy as np
-from PIL import Image, ImageOps
 
 from mediadedup.config import MatchingConfig
+from mediadedup.features.image import load_normalized_image
 
 
 @dataclass(slots=True)
@@ -44,12 +43,8 @@ class PreparedLocalImage:
 
 
 def _gray(path: Path, max_side: int = 1400) -> np.ndarray:
-    with path.open("rb") as handle:
-        raw = handle.read()
-    with Image.open(io.BytesIO(raw)) as image:
-        image = ImageOps.exif_transpose(image).convert("L")
-        image.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
-        return np.asarray(image, dtype=np.uint8)
+    rgb, _width, _height, _animated = load_normalized_image(path, max_side=max_side)
+    return cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
 
 
 def _empty(left: int = 0, right: int = 0, matches: int = 0) -> LocalVerification:

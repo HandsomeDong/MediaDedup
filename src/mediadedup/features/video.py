@@ -122,10 +122,26 @@ def _frame_at(ffmpeg: str, path: Path, timestamp_ms: int) -> np.ndarray:
     result = _run([ffmpeg, "-v", "error", "-ss", f"{timestamp_ms / 1000:.3f}", "-i", str(path),
                    "-frames:v", "1", "-vf", "scale=160:160:force_original_aspect_ratio=decrease",
                    "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"], timeout=60)
-    frame = cv2.imdecode(np.frombuffer(result.stdout, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if not result.stdout:
+        raise ValueError(f"FFmpeg 在 {timestamp_ms}ms 没有输出视频帧")
+    try:
+        frame = cv2.imdecode(np.frombuffer(result.stdout, dtype=np.uint8), cv2.IMREAD_COLOR)
+    except cv2.error as exc:
+        raise ValueError(f"无法解码 {timestamp_ms}ms 视频帧") from exc
     if frame is None:
         raise ValueError(f"无法解码 {timestamp_ms}ms 视频帧")
     return frame
+
+
+def _nearby_timestamps(timestamp_ms: int, duration_ms: int) -> list[int]:
+    """Return the requested timestamp followed by nearby recovery points."""
+    upper = max(0, duration_ms - 1)
+    values: list[int] = []
+    for offset in (0, -1000, 1000, -2000, 2000):
+        candidate = min(upper, max(0, timestamp_ms + offset))
+        if candidate not in values:
+            values.append(candidate)
+    return values
 
 
 def _color(frame: np.ndarray) -> bytes:
@@ -222,14 +238,21 @@ def extract_video_features(path: Path, max_frames: int = 24, scene_threshold: fl
     crop_hashes: list[tuple[int, int]] = []
     for timestamp in timestamps:
         if checkpoint: checkpoint()
-        try:
-            frame = _frame_at(ffmpeg, path, timestamp)
-        except (subprocess.SubprocessError, ValueError):
+        frame: np.ndarray | None = None
+        sampled_timestamp = timestamp
+        for candidate in _nearby_timestamps(timestamp, int(metadata["duration_ms"])):
+            try:
+                frame = _frame_at(ffmpeg, path, candidate)
+            except (subprocess.SubprocessError, ValueError):
+                continue
+            sampled_timestamp = candidate
+            break
+        if frame is None:
             continue
         border_ratios.append(_black_border_ratio(frame))
         normalized_frame = _crop_black_bars(frame)
         gray = cv2.cvtColor(normalized_frame, cv2.COLOR_BGR2GRAY)
-        successful.append(timestamp)
+        successful.append(sampled_timestamp)
         phashes.append(phash(gray))
         dhashes.append(dhash(gray))
         crop_hashes.append(_crop_hashes(gray))

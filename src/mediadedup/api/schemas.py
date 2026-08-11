@@ -36,6 +36,7 @@ class DuplicateScopeRequest(BaseModel):
 
 class FolderGroupSelectionRequest(DuplicateScopeRequest):
     group_keys: list[str] = Field(min_length=1)
+    media_type: str = Field(default="all", pattern="^(all|image|video)$")
 
 
 class ExclusionsRequest(BaseModel):

@@ -132,6 +132,8 @@ class ResultApplicationService:
             media_id = item.get(f"{prefix}_media_id")
             if media_id is not None:
                 item[f"{prefix}_path"] = str(self.db.resolve_media_path(int(media_id), project_id))
+        types = {str(item.get("left_type") or ""), str(item.get("right_type") or "")}
+        item["media_type"] = "video" if "video" in types else "image"
         return item
 
     def _scope_project_id(self, scope_type: str, scope_id: int) -> int | None:
@@ -142,10 +144,11 @@ class ResultApplicationService:
                               (scope_id,)).fetchone()
         return int(row[0]) if row is not None else None
 
-    def duplicates(self, limit: int = 200, minimum_similarity: float | None = None) -> list[dict[str, Any]]:
+    def duplicates(self, limit: int = 100, minimum_similarity: float | None = None,
+                   media_type: str = "all") -> list[dict[str, Any]]:
         threshold = self.config.matching.display_similarity_threshold if minimum_similarity is None else minimum_similarity
         return [self._resolve_match_paths(to_dict(row))
-                for row in self.db.list_matches(min(limit, 1000), threshold)]
+                for row in self.db.list_matches(min(limit, 1000), threshold, media_type)]
 
     def errors(self, limit: int = 500, *, category: str | None = None,
                resolved: bool | None = False, project_id: int | None = None,
@@ -168,8 +171,9 @@ class ResultApplicationService:
             raise KeyError(match_id)
         return self._resolve_match_paths(to_dict(row))
 
-    def grouped_duplicates(self, limit: int = 1000, minimum_similarity: float | None = None) -> list[dict[str, Any]]:
-        rows = self.duplicates(limit, minimum_similarity)
+    def grouped_duplicates(self, limit: int = 100, minimum_similarity: float | None = None,
+                           media_type: str = "all") -> list[dict[str, Any]]:
+        rows = self.duplicates(limit, minimum_similarity, media_type)
         groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
         for row in rows:
             left = os.path.normpath(str(Path(row["left_path"]).parent))
@@ -212,15 +216,16 @@ class ResultApplicationService:
                 "batches": [to_dict(row) for row in scopes["batches"]],
                 "minimum_similarity": threshold}
 
-    def duplicate_page(self, scope_type: str, scope_id: int, *, limit: int = 1000,
+    def duplicate_page(self, scope_type: str, scope_id: int, *, limit: int = 100,
                        minimum_similarity: float | None = None, snapshot: str | None = None,
-                       cursor: str | None = None, loaded_before: int = 0) -> dict[str, Any]:
+                       cursor: str | None = None, loaded_before: int = 0,
+                       media_type: str = "all") -> dict[str, Any]:
         threshold = (self.config.matching.display_similarity_threshold
                      if minimum_similarity is None else minimum_similarity)
         decoded = self._decode_cursor(cursor, 2)
         page_cursor = (str(decoded[0]), int(decoded[1])) if decoded else None
         rows, total, snapshot = self.db.scoped_match_page(
-            scope_type, scope_id, threshold, limit, snapshot, page_cursor)
+            scope_type, scope_id, threshold, limit, snapshot, page_cursor, media_type)
         project_id = self._scope_project_id(scope_type, scope_id)
         items = [self._resolve_match_paths(to_dict(row), project_id) for row in rows]
         cumulative = max(0, loaded_before) + len(items)
@@ -232,23 +237,27 @@ class ResultApplicationService:
                 "next_cursor": next_cursor, "has_more": bool(next_cursor),
                 "snapshot": snapshot, "minimum_similarity": threshold}
 
-    def duplicate_folder_groups(self, scope_type: str, scope_id: int, *, limit: int = 200,
+    def duplicate_folder_groups(self, scope_type: str, scope_id: int, *, limit: int = 100,
                                 minimum_similarity: float | None = None,
                                 snapshot: str | None = None,
                                 cursor: str | None = None,
-                                loaded_before: int = 0) -> dict[str, Any]:
+                                loaded_before: int = 0,
+                                media_type: str = "all") -> dict[str, Any]:
         threshold = (self.config.matching.display_similarity_threshold
                      if minimum_similarity is None else minimum_similarity)
         decoded = self._decode_cursor(cursor, 3)
         page_cursor = tuple(str(value) for value in decoded) if decoded else None
         rows, total, snapshot = self.db.scoped_folder_group_page(
-            scope_type, scope_id, threshold, limit, snapshot, page_cursor)  # type: ignore[arg-type]
+            scope_type, scope_id, threshold, limit, snapshot, page_cursor,
+            media_type)  # type: ignore[arg-type]
         items = []
         for row in rows:
             item = to_dict(row)
             item["count"] = int(item.pop("item_count"))
             item["key"] = self._group_key(str(item["left_folder"]), str(item["right_folder"]))
             item["levels"] = str(item.get("levels") or "").split(",")
+            media_types = {value for value in str(item.pop("media_types", "") or "").split(",") if value}
+            item["media_type"] = (next(iter(media_types)) if len(media_types) == 1 else "mixed")
             items.append(item)
         cumulative = max(0, loaded_before) + len(items)
         next_cursor = None
@@ -261,18 +270,20 @@ class ResultApplicationService:
                 "snapshot": snapshot, "minimum_similarity": threshold}
 
     def duplicate_folder_ids(self, scope_type: str, scope_id: int, group_key: str,
-                             minimum_similarity: float | None = None) -> list[int]:
+                             minimum_similarity: float | None = None,
+                             media_type: str = "all") -> list[int]:
         folders = self._decode_cursor(group_key, 2)
         assert folders is not None
         threshold = (self.config.matching.display_similarity_threshold
                      if minimum_similarity is None else minimum_similarity)
         return self.db.scoped_folder_match_ids(scope_type, scope_id, threshold,
-                                               str(folders[0]), str(folders[1]))
+                                               str(folders[0]), str(folders[1]), media_type)
 
     def duplicate_folder_items(self, scope_type: str, scope_id: int, group_key: str, *,
-                               limit: int = 1000, minimum_similarity: float | None = None,
+                               limit: int = 100, minimum_similarity: float | None = None,
                                snapshot: str | None = None, cursor: str | None = None,
-                               loaded_before: int = 0) -> dict[str, Any]:
+                               loaded_before: int = 0,
+                               media_type: str = "all") -> dict[str, Any]:
         folders = self._decode_cursor(group_key, 2)
         assert folders is not None
         threshold = (self.config.matching.display_similarity_threshold
@@ -281,7 +292,7 @@ class ResultApplicationService:
         page_cursor = (str(decoded[0]), int(decoded[1])) if decoded else None
         rows, total, snapshot = self.db.scoped_folder_match_page(
             scope_type, scope_id, threshold, str(folders[0]), str(folders[1]),
-            limit, snapshot, page_cursor)
+            limit, snapshot, page_cursor, media_type)
         project_id = self._scope_project_id(scope_type, scope_id)
         items = [self._resolve_match_paths(to_dict(row), project_id) for row in rows]
         cumulative = max(0, loaded_before) + len(items)

@@ -73,6 +73,31 @@ def test_inventory_file_failure_and_unsupported_files_do_not_abort_job(
                and "oversized timestamp" in row["message"] for row in errors)
 
 
+def test_retry_errors_deletes_only_successful_original_records(
+        database, config, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    recovered = tmp_path / "recovered.jpg"; recovered.write_bytes(b"retry")
+    still_broken = tmp_path / "still-broken.jpg"; still_broken.write_bytes(b"retry")
+    original_job = database.create_job("full", [tmp_path])
+    database.record_error(original_job, None, recovered, "feature", ValueError("old recovered"))
+    database.record_error(original_job, None, still_broken, "feature", ValueError("old broken"))
+    scanner = ScanService(database, config)
+
+    def retry(paths):
+        assert set(paths) == {recovered, still_broken}
+        retry_job = database.create_job("incremental", paths)
+        database.record_error(retry_job, None, still_broken, "feature", ValueError("still broken"))
+        return retry_job
+
+    monkeypatch.setattr(scanner, "incremental_scan", retry)
+    retry_job = scanner.retry_errors(original_job)
+
+    old = database.list_error_events(20, category="scan", resolved=None, job_id=original_job)
+    new = database.list_error_events(20, category="scan", resolved=None, job_id=retry_job)
+    assert [Path(row["path"]) for row in old] == [still_broken]
+    assert int(old[0]["retry_count"]) == 1
+    assert [Path(row["path"]) for row in new] == [still_broken]
+
+
 def test_project_scan_saves_project_and_file_information(database, config, source_image: Path, tmp_path: Path) -> None:
     project_dir = tmp_path / "收藏项目"; project_dir.mkdir()
     target = project_dir / "项目 图片.png"; shutil.copyfile(source_image, target)
