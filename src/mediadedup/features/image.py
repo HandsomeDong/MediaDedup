@@ -85,6 +85,12 @@ def _load_normalized_image(path: Path, max_side: int) -> tuple[np.ndarray, int, 
             raise
         flags = cv2.IMREAD_COLOR | getattr(cv2, "IMREAD_IGNORE_ORIENTATION", 0)
         bgr = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), flags)
+        # Newer OpenCV builds can reject a recoverable JPEG solely because its
+        # end-of-image marker is missing.  Retry with a repaired in-memory copy;
+        # never alter the source file on disk.
+        if bgr is None and raw.startswith(b"\xff\xd8") and not raw.endswith(b"\xff\xd9"):
+            repaired_raw = raw + b"\xff\xd9"
+            bgr = cv2.imdecode(np.frombuffer(repaired_raw, dtype=np.uint8), flags)
         if bgr is None:
             raise exc
         with Image.open(io.BytesIO(raw)) as metadata:

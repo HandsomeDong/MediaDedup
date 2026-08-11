@@ -4,6 +4,8 @@ import io
 import shutil
 from pathlib import Path
 
+import cv2
+import numpy as np
 from PIL import Image, ImageOps
 
 from mediadedup.features.hashing import hamming
@@ -74,6 +76,31 @@ def test_truncated_jpeg_uses_recoverable_decoder_and_is_marked_corrupt(tmp_path:
 
     feature = extract_image_features(path)
 
+    assert (feature.width, feature.height) == (96, 64)
+    assert feature.is_corrupt is True
+
+
+def test_truncated_jpeg_retries_with_in_memory_eoi_for_strict_opencv(
+        tmp_path: Path, monkeypatch) -> None:
+    encoded = io.BytesIO()
+    Image.new("RGB", (96, 64), "#52739a").save(encoded, "JPEG", quality=90)
+    path = tmp_path / "missing-eoi.jpg"
+    path.write_bytes(encoded.getvalue()[:-10])
+    original_imdecode = cv2.imdecode
+    decoded_tails: list[bytes] = []
+
+    def strict_imdecode(buffer: np.ndarray, flags: int):
+        raw = buffer.tobytes()
+        decoded_tails.append(raw[-2:])
+        if not raw.endswith(b"\xff\xd9"):
+            return None
+        return original_imdecode(buffer, flags)
+
+    monkeypatch.setattr("mediadedup.features.image.cv2.imdecode", strict_imdecode)
+
+    feature = extract_image_features(path)
+
+    assert decoded_tails == [path.read_bytes()[-2:], b"\xff\xd9"]
     assert (feature.width, feature.height) == (96, 64)
     assert feature.is_corrupt is True
 
