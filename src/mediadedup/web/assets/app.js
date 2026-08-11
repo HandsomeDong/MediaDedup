@@ -125,17 +125,48 @@ function table(headers, rows, className = '') {
   return `<div class="table-wrap ${className}"><table><thead><tr>${headers.map(h => `<th>${h}</th>`).join('')}</tr></thead><tbody>${rows.join('') || `<tr><td colspan="${headers.length}" class="empty">暂无数据</td></tr>`}</tbody></table></div>`;
 }
 
+function enhanceResponsiveTables() {
+  document.querySelectorAll('.table-wrap table').forEach(tableElement => {
+    const labels = [...tableElement.querySelectorAll('thead th')].map(cell => cell.textContent.trim());
+    tableElement.querySelectorAll('tbody tr:not(.virtual-spacer)').forEach(row => {
+      [...row.children].forEach((cell, index) => {
+        if (!cell.hasAttribute('colspan')) cell.dataset.label = labels[index] || '';
+      });
+    });
+  });
+}
+
+function ensureHeaderTools() {
+  const header = document.querySelector('main>header'), refresh = $('#refresh');
+  if (!header || !refresh) return;
+  let tools = header.querySelector('.header-tools');
+  if (!tools) {
+    tools = document.createElement('div');
+    tools.className = 'header-tools';
+    header.appendChild(tools);
+  }
+  if (!$('#mobile-status-dot')) tools.insertAdjacentHTML('afterbegin', '<div class="mobile-server-state"><i id="mobile-status-dot"></i><span><b id="mobile-server-label">连接中</b><small id="mobile-server-address">—</small></span></div>');
+  if (refresh.parentElement !== tools) tools.appendChild(refresh);
+}
+
+function setServerIdentity(status, label) {
+  ensureHeaderTools();
+  ['#status-dot','#mobile-status-dot'].forEach(selector => { const dot=$(selector); if(dot)dot.className=status; });
+  ['#server-label','#mobile-server-label'].forEach(selector => { const node=$(selector); if(node)node.textContent=label; });
+  ['#server-address','#mobile-server-address'].forEach(selector => { const node=$(selector); if(node)node.textContent=location.host||location.origin; });
+}
+
 async function checkHealth() {
-  const address=$('#server-address');if(address)address.textContent=location.host||location.origin;
+  if (!state.health) setServerIdentity('', '正在连接后端…'); else ensureHeaderTools();
   try {
     state.health = await api('/health');
-    $('#status-dot').className = 'ok'; $('#server-label').textContent = `后端 ${state.health.server_version}`;
+    setServerIdentity('ok', `后端 ${state.health.server_version}`);
     const bad = (state.health.storage_roots || []).filter(item => item.storage_state !== 'available');
     const banner = $('#storage-banner');
     if (bad.length) { banner.classList.remove('hidden'); banner.textContent = `有 ${bad.length} 个媒体根目录不可用。扫描进度会保留，并等待存储恢复。`; }
     else banner.classList.add('hidden');
   } catch (error) {
-    $('#status-dot').className = 'bad'; $('#server-label').textContent = '后端不可用';
+    setServerIdentity('bad', '后端不可用');
     $('#storage-banner').classList.remove('hidden'); $('#storage-banner').textContent = `无法连接后端：${error.message}`;
   }
 }
@@ -473,6 +504,7 @@ async function render(options = {}) {
     const html = await renderer();
     if (revision !== state.renderRevision || targetPage !== state.page) return;
     updateContentSmoothly(html, pageChanged);
+    enhanceResponsiveTables();
     state.renderedPage = targetPage;
     if (targetPage === 'duplicates') {
       syncAllGroupCheckboxes();

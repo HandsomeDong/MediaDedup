@@ -158,6 +158,14 @@ def test_web_live_updates_use_sse_without_periodic_full_page_repaint() -> None:
     assert 'body[data-page="duplicates"] main' in stylesheet
     assert "grid-template-rows:minmax(285px,52fr) minmax(225px,48fr)" in stylesheet
     assert "height:clamp(105px,14dvh,150px)" in stylesheet
+    assert "function enhanceResponsiveTables" in script
+    assert "cell.dataset.label = labels[index]" in script
+    assert "function ensureHeaderTools" in script
+    assert "mobile-server-state" in index and "mobile-server-state" in stylesheet
+    assert "height:calc(76px + env(safe-area-inset-bottom))" in stylesheet
+    assert ".table-wrap:not(.duplicate-scroll):not(.group-detail-scroll)" in stylesheet
+    assert ".duplicate-scroll table{min-width:960px}" in stylesheet
+    assert "@media(pointer:coarse)" in stylesheet
 
 
     assert "app.css?v=" in index and "app.js?v=" in index
