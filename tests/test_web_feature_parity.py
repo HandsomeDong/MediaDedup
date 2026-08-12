@@ -164,7 +164,17 @@ def test_web_live_updates_use_sse_without_periodic_full_page_repaint() -> None:
     assert "mobile-server-state" in index and "mobile-server-state" in stylesheet
     assert "height:calc(76px + env(safe-area-inset-bottom))" in stylesheet
     assert ".table-wrap:not(.duplicate-scroll):not(.group-detail-scroll)" in stylesheet
-    assert ".duplicate-scroll table{min-width:960px}" in stylesheet
+    assert "function duplicateMobileCard" in script
+    assert "function handleDuplicateMobileScroll" in script
+    assert "duplicateRequestPromise" in script
+    assert "await state.duplicateRequestPromise" in script
+    assert "正在加载重复条目…" in script
+    assert "state.duplicateDesktopScrollTop=element.scrollTop" in script
+    assert "state.duplicateMobileScrollTop=element.scrollTop" in script
+    assert "mobile.scrollTop=Math.min(state.duplicateMobileScrollTop" in script
+    assert "height:52dvh;min-height:360px;overflow-y:auto" in stylesheet
+    assert ".duplicate-table,.group-detail-scroll{display:none}" in stylesheet
+    assert "touch-action:pan-y" in stylesheet
     assert "@media(pointer:coarse)" in stylesheet
 
 
