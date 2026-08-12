@@ -175,6 +175,10 @@ def test_web_live_updates_use_sse_without_periodic_full_page_repaint() -> None:
     assert "height:52dvh;min-height:360px;overflow-y:auto" in stylesheet
     assert ".duplicate-table,.group-detail-scroll{display:none}" in stylesheet
     assert "touch-action:pan-y" in stylesheet
+    assert 'body[data-page="duplicates"] .duplicate-mobile-list{display:block!important' in stylesheet
+    assert 'body[data-page="duplicates"] .duplicate-table,' in stylesheet
+    assert "height:clamp(390px,56dvh,620px)" in stylesheet
+    assert "min-height:34px;padding:5px 8px" in stylesheet
     assert "@media(pointer:coarse)" in stylesheet
 
 
@@ -213,6 +217,11 @@ def test_web_live_updates_use_sse_without_periodic_full_page_repaint() -> None:
     assert "project.active_job_id" in script
     assert "项目当前累计文件数" in script
     assert "/duplicate-folder-groups" in script
+    assert "pageUnit=state.duplicateView==='grouped'?'个文件夹组':'条'" in script
+    assert "function refreshDuplicateGroup(details,key)" in script
+    assert "refreshDuplicateGroup(details,key);" in script
+    assert "window.matchMedia('(max-width: 900px)').matches" in script
+    assert "toggleGroupOpen" not in script
     assert "duplicate-inspector" in script
     assert "duplicate-actions" in script
     assert "function syncGroupCheckbox" in script

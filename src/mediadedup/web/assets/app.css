@@ -71,3 +71,53 @@ main{padding:16px 10px calc(94px + env(safe-area-inset-bottom))}header{align-ite
 @media(max-width:390px){.toolbar,.action-section>.toolbar,.duplicate-actions .toolbar{grid-template-columns:1fr}.mobile-server-state{max-width:112px}header p{display:none}}
 @media(max-width:340px){.cards{grid-template-columns:1fr}}
 @media(pointer:coarse){button,select,input[type="checkbox"],input[type="radio"]{touch-action:manipulation}button:not(.small){min-height:44px}}
+
+/* Duplicate review uses the card workspace on phones and portrait tablets.
+   Keep this block last so the earlier tablet table rules cannot win. */
+@media(max-width:900px){
+body[data-page="duplicates"] main{padding:14px 12px 92px}
+body[data-page="duplicates"] header{margin-bottom:10px}
+body[data-page="duplicates"] header h1{font-size:24px}
+body[data-page="duplicates"] header p{font-size:12px}
+body[data-page="duplicates"] .duplicates-workspace{display:block;height:auto;min-height:0;overflow:visible}
+body[data-page="duplicates"] .duplicates-workspace>.panel{padding:12px;margin-bottom:10px;border-radius:12px}
+body[data-page="duplicates"] .duplicate-list-panel{display:flex;height:auto;min-height:0;max-height:none}
+body[data-page="duplicates"] .duplicate-scope-bar{display:grid;grid-template-columns:minmax(0,1fr) minmax(110px,.42fr);gap:7px 8px;margin-bottom:9px;align-items:end}
+body[data-page="duplicates"] .duplicate-scope-bar .tabs{grid-column:1/-1;display:grid;grid-template-columns:1fr 1fr;gap:6px;margin:0;padding:3px;border:1px solid var(--line);border-radius:9px;background:#0a1421;overflow:visible}
+body[data-page="duplicates"] .duplicate-scope-bar .tabs button{min-width:0;min-height:34px;padding:5px 8px;border:0;border-radius:7px;font-size:13px;line-height:1.2}
+body[data-page="duplicates"] .duplicate-scope-bar .field label{margin:0 0 3px;font-size:10px}
+body[data-page="duplicates"] .duplicate-scope-bar select{height:38px;min-height:38px;padding:5px 9px;font-size:14px;border-radius:8px}
+body[data-page="duplicates"] .duplicate-list-panel>.panel-head{display:flex;flex-direction:row;align-items:flex-end;gap:8px;margin-bottom:5px}
+body[data-page="duplicates"] .duplicate-list-panel>.panel-head>div:first-child{min-width:0;flex:1}
+body[data-page="duplicates"] .duplicate-list-panel>.panel-head h2{font-size:16px}
+body[data-page="duplicates"] .duplicate-list-panel>.panel-head small{display:block;font-size:10px;line-height:1.3}
+body[data-page="duplicates"] .view-switch{flex:0 0 auto;padding:2px;border-radius:8px}
+body[data-page="duplicates"] .view-switch button{min-height:32px;padding:5px 8px;font-size:12px;white-space:nowrap}
+body[data-page="duplicates"] .duplicate-load-status{padding:5px 4px 7px;font-size:11px;line-height:1.35}
+body[data-page="duplicates"] .duplicate-table,
+body[data-page="duplicates"] .group-detail-scroll{display:none!important}
+body[data-page="duplicates"] .duplicate-mobile-list{display:block!important;height:clamp(390px,56dvh,620px);min-height:390px;overflow-y:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch;touch-action:pan-y;padding:2px 1px 12px;scrollbar-gutter:stable}
+body[data-page="duplicates"] .duplicate-mobile-group-items{display:grid!important;gap:7px}
+body[data-page="duplicates"] .duplicate-mobile-card{gap:6px;padding:9px 10px;margin-bottom:7px;border-radius:10px}
+body[data-page="duplicates"] .duplicate-mobile-card-head{gap:6px}
+body[data-page="duplicates"] .duplicate-mobile-card-head label{font-size:11px}
+body[data-page="duplicates"] .duplicate-mobile-card-head input{width:17px;height:17px}
+body[data-page="duplicates"] .duplicate-mobile-card-head strong{font-size:16px}
+body[data-page="duplicates"] .duplicate-mobile-meta{gap:5px;font-size:10px}
+body[data-page="duplicates"] .duplicate-mobile-path{grid-template-columns:20px minmax(0,1fr);gap:6px;padding:6px 7px;font-size:11px}
+body[data-page="duplicates"] .duplicate-mobile-path b{width:20px;height:20px;border-radius:5px;font-size:10px}
+body[data-page="duplicates"] .duplicate-inspector-panel>.panel-head{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:7px;margin-bottom:8px}
+body[data-page="duplicates"] .duplicate-inspector-panel>.panel-head h2{font-size:16px}
+body[data-page="duplicates"] .duplicate-inspector-panel>.panel-head .toolbar{display:flex;width:auto;gap:5px}
+body[data-page="duplicates"] .duplicate-inspector-panel>.panel-head button{width:auto;min-height:34px;padding:5px 8px;font-size:11px}
+body[data-page="duplicates"] .duplicate-actions{padding:7px 8px}
+body[data-page="duplicates"] .duplicate-actions .action-section{padding:7px 0}
+body[data-page="duplicates"] .duplicate-actions .toolbar{grid-template-columns:1fr 1fr;gap:5px}
+body[data-page="duplicates"] .duplicate-actions button{min-height:36px;padding:5px 6px;font-size:11px}
+}
+@media(max-width:520px){
+body[data-page="duplicates"] .duplicate-scope-bar{grid-template-columns:1fr 112px}
+body[data-page="duplicates"] .duplicate-list-panel>.panel-head{display:grid;grid-template-columns:1fr}
+body[data-page="duplicates"] .view-switch{justify-self:start}
+body[data-page="duplicates"] .duplicate-mobile-list{height:58dvh;min-height:410px}
+}

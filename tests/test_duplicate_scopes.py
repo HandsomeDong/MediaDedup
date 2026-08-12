@@ -123,6 +123,28 @@ def test_folder_groups_are_server_aggregated_and_scope_clear_isolated(tmp_path: 
     assert scopes["projects"][0]["total_count"] == 0
 
 
+def test_folder_group_default_page_contains_100_groups_not_100_matches(tmp_path: Path) -> None:
+    services, project_id = _seed_scoped_matches(tmp_path, 150)
+    root = Path(services.database.get_project(project_id)["path"])
+    with services.database.transaction() as con:
+        rows = con.execute("""SELECT r.id FROM duplicate_match d
+            JOIN media_item r ON r.id=d.right_media_id ORDER BY d.id""").fetchall()
+        for index, row in enumerate(rows):
+            path = root / f"unique-folder-{index:03d}" / f"right-{index:03d}.jpg"
+            con.execute("UPDATE media_item SET path=?,normalized_path=? WHERE id=?",
+                        (str(path), normalize_path(path), int(row["id"])))
+
+    client = TestClient(create_api_app(services))
+    groups = client.get("/api/v1/duplicate-folder-groups", params={
+        "scope_type": "project", "scope_id": project_id,
+    }).json()
+
+    assert groups["total_count"] == 150
+    assert groups["loaded_count"] == len(groups["items"]) == 100
+    assert groups["has_more"] is True
+    assert sum(group["count"] for group in groups["items"]) == 100
+
+
 def test_scoped_results_and_folder_groups_follow_relocated_project(tmp_path: Path) -> None:
     services, project_id = _seed_scoped_matches(tmp_path, 5)
     with services.database.connect() as con:
