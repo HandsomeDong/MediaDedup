@@ -97,9 +97,15 @@ def test_media_root_settings_and_safe_server_directory_browser(tmp_path: Path) -
 
     listing = client.get("/api/v1/storage/browse", params={"path": str(allowed)})
     assert listing.status_code == 200
-    assert listing.json()["directories"] == [{"name": child.name, "path": str(child)}]
-    assert listing.json()["files"] == [{"name": media_file.name, "path": str(media_file),
-                                         "media_type": "image", "size": media_file.stat().st_size}]
+    directory_row = listing.json()["directories"][0]
+    assert {key: directory_row[key] for key in ("name", "path")} == {
+        "name": child.name, "path": str(child)}
+    assert directory_row["created_at"] and directory_row["modified_at"]
+    file_row = listing.json()["files"][0]
+    assert {key: file_row[key] for key in ("name", "path", "media_type", "size")} == {
+        "name": media_file.name, "path": str(media_file),
+        "media_type": "image", "size": media_file.stat().st_size}
+    assert file_row["created_at"] and file_row["modified_at"]
     assert client.get("/api/v1/storage/browse", params={"path": str(outside)}).status_code == 409
     project = client.post("/api/v1/projects", json={"name": "浏览范围项目", "path": str(allowed)}).json()
     project_listing = client.get(f"/api/v1/projects/{project['id']}/browse",
@@ -112,9 +118,9 @@ def test_media_root_settings_and_safe_server_directory_browser(tmp_path: Path) -
         "scope": "incremental", "path": str(incremental)
     })
     assert incremental_listing.status_code == 200
-    assert incremental_listing.json()["directories"] == [{
-        "name": incremental_child.name, "path": str(incremental_child)
-    }]
+    incremental_row = incremental_listing.json()["directories"][0]
+    assert {key: incremental_row[key] for key in ("name", "path")} == {
+        "name": incremental_child.name, "path": str(incremental_child)}
     assert client.get("/api/v1/storage/browse", params={
         "scope": "incremental", "path": str(allowed)
     }).status_code == 409
@@ -151,13 +157,38 @@ def test_directory_browser_preserves_configured_alias_after_security_resolution(
     result = ApplicationServices._browse_directory(str(alias_root), [alias_root], "媒体根目录")
     assert result["path"] == str(alias_root)
     assert result["root"] == str(alias_root)
-    assert result["directories"] == [{"name": "child", "path": str(alias_root / "child")}]
+    assert [{key: row[key] for key in ("name", "path")} for row in result["directories"]] == [
+        {"name": "child", "path": str(alias_root / "child")}]
 
     services = create_services(data_root=tmp_path / "data", bootstrap_path=tmp_path / "bootstrap.toml")
     services.config.storage.windows_path_mappings = {str(alias_root): "Z:\\"}
     mapped = services.windows_client_path(str(real_root / "child" / "photo.jpg"))
     assert mapped["available"] is True
     assert mapped["path"] == r"Z:\child\photo.jpg"
+
+
+def test_directory_browser_returns_timestamps_and_sorts_before_limiting(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    older = root / "alpha"
+    newer = root / "beta"
+    older.mkdir(parents=True)
+    newer.mkdir()
+    os.utime(older, (1_600_000_000, 1_600_000_000))
+    os.utime(newer, (1_700_000_000, 1_700_000_000))
+
+    by_modified = ApplicationServices._browse_directory(
+        str(root), [root], "test root", "modified", "desc")
+    assert [row["name"] for row in by_modified["directories"]] == ["beta", "alpha"]
+    assert all(row["created_at"] and row["modified_at"]
+               for row in by_modified["directories"])
+
+    by_name = ApplicationServices._browse_directory(
+        str(root), [root], "test root", "name", "desc")
+    assert [row["name"] for row in by_name["directories"]] == ["beta", "alpha"]
+
+    by_created = ApplicationServices._browse_directory(
+        str(root), [root], "test root", "created", "asc")
+    assert len(by_created["directories"]) == 2
 
 
 def test_storage_root_removal_is_isolated_and_idempotent(tmp_path: Path) -> None:

@@ -136,9 +136,11 @@ def create_api_app(services: ApplicationServices | None = None, *, data_root: Pa
         return services.projects.exclusions(project_id)
 
     @app.get("/api/v1/projects/{project_id}/browse")
-    def browse_project(project_id: int, path: str = Query(min_length=1)) -> dict[str, Any]:
+    def browse_project(project_id: int, path: str = Query(min_length=1),
+                       sort_by: str = Query("name", pattern="^(name|created|modified)$"),
+                       order: str = Query("asc", pattern="^(asc|desc)$")) -> dict[str, Any]:
         try:
-            return services.browse_project_directory(project_id, path)
+            return services.browse_project_directory(project_id, path, sort_by, order)
         except BaseException as exc:
             raise _translate_error(exc) from exc
 
@@ -584,9 +586,11 @@ def create_api_app(services: ApplicationServices | None = None, *, data_root: Pa
 
     @app.get("/api/v1/storage/browse")
     def browse_storage(path: str = Query(min_length=1),
-                       scope: str = Query("media", pattern="^(media|incremental)$")) -> dict[str, Any]:
+                       scope: str = Query("media", pattern="^(media|incremental)$"),
+                       sort_by: str = Query("name", pattern="^(name|created|modified)$"),
+                       order: str = Query("asc", pattern="^(asc|desc)$")) -> dict[str, Any]:
         try:
-            return services.browse_storage_directory(path, scope)
+            return services.browse_storage_directory(path, scope, sort_by, order)
         except BaseException as exc:
             raise _translate_error(exc) from exc
 

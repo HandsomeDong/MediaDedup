@@ -240,7 +240,11 @@ def test_web_live_updates_use_sse_without_periodic_full_page_repaint() -> None:
     assert "openProjectActionPicker" in script
     assert "browseProjectActionPath" in script
     assert "commitProjectActionPicker" in script
-    assert "`/projects/${picker.projectId}/browse?path=" in script
+    assert "sort_by:picker.sortBy" in script
+    assert "order:picker.sortOrder" in script
+    assert "创建时间" in script
+    assert "修改时间" in script
+    assert "projectActionEntryMeta" in script
     assert "promptPaths" not in script
     assert "选择当前整个文件夹" in script
     assert "data.files||[]" in script

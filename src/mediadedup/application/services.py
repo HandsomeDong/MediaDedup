@@ -12,6 +12,7 @@ import json
 import sqlite3
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
 from typing import Any, Callable
 
@@ -866,23 +867,31 @@ class ApplicationServices:
     def incremental_roots(self) -> list[dict[str, Any]]:
         return self.storage_roots("incremental")
 
-    def browse_storage_directory(self, path_text: str, scope: str = "media") -> dict[str, Any]:
+    def browse_storage_directory(self, path_text: str, scope: str = "media",
+                                 sort_by: str = "name", order: str = "asc") -> dict[str, Any]:
         if scope not in {"media", "incremental"}:
             raise ValueError("不支持的存储目录类型")
         configured_values = (self.config.storage.media_browse_roots if scope == "media"
                              else self.config.storage.incremental_browse_roots)
         configured = [Path(value).expanduser() for value in configured_values]
         label = "媒体根目录" if scope == "media" else "增量查重根目录"
-        return self._browse_directory(path_text, configured, label)
+        return self._browse_directory(path_text, configured, label, sort_by, order)
 
-    def browse_project_directory(self, project_id: int, path_text: str) -> dict[str, Any]:
+    def browse_project_directory(self, project_id: int, path_text: str,
+                                 sort_by: str = "name", order: str = "asc") -> dict[str, Any]:
         project = self.database.get_project(project_id)
         if project is None:
             raise KeyError(project_id)
-        return self._browse_directory(path_text, [Path(project["path"]).expanduser()], "项目目录")
+        return self._browse_directory(path_text, [Path(project["path"]).expanduser()],
+                                      "项目目录", sort_by, order)
 
     @staticmethod
-    def _browse_directory(path_text: str, configured: list[Path], label: str) -> dict[str, Any]:
+    def _browse_directory(path_text: str, configured: list[Path], label: str,
+                          sort_by: str = "name", order: str = "asc") -> dict[str, Any]:
+        if sort_by not in {"name", "created", "modified"}:
+            raise ValueError("unsupported directory sort field")
+        if order not in {"asc", "desc"}:
+            raise ValueError("unsupported directory sort order")
         if not configured:
             raise RuntimeError(f"尚未配置可浏览的{label}，请先到设置页面配置")
         candidate = Path(path_text).expanduser()
@@ -911,24 +920,50 @@ class ApplicationServices:
         display_path = display_root.joinpath(*resolved.relative_to(allowed).parts)
         try:
             entries = list(resolved.iterdir())
-            children = sorted((entry for entry in entries if entry.is_dir()),
-                              key=lambda entry: entry.name.casefold())
-            media_files = sorted((entry for entry in entries
-                                  if entry.is_file() and classify(entry) is not MediaType.UNSUPPORTED),
-                                 key=lambda entry: entry.name.casefold())
+            children = [(entry, entry.stat()) for entry in entries if entry.is_dir()]
+            media_files = [(entry, entry.stat()) for entry in entries
+                           if entry.is_file() and classify(entry) is not MediaType.UNSUPPORTED]
+
+            def created_time_ns(stat: os.stat_result) -> int:
+                birth_ns = getattr(stat, "st_birthtime_ns", None)
+                if birth_ns is not None:
+                    return int(birth_ns)
+                birth = getattr(stat, "st_birthtime", None)
+                return int(birth * 1_000_000_000) if birth is not None else int(stat.st_ctime_ns)
+
+            def sort_entries(rows: list[tuple[Path, os.stat_result]]) -> None:
+                # Stable secondary name ordering keeps equal timestamps predictable.
+                rows.sort(key=lambda row: row[0].name.casefold())
+                if sort_by == "name":
+                    if order == "desc":
+                        rows.reverse()
+                else:
+                    key = (created_time_ns if sort_by == "created"
+                           else lambda stat: int(stat.st_mtime_ns))
+                    rows.sort(key=lambda row: key(row[1]), reverse=order == "desc")
+
+            sort_entries(children)
+            sort_entries(media_files)
             limited = children[:500]
             limited_files = media_files[:500]
-            file_rows = [{"name": entry.name, "path": str(display_path / entry.name),
+            def timestamp(ns: int) -> str:
+                return datetime.fromtimestamp(ns / 1_000_000_000, timezone.utc).isoformat()
+
+            def common_row(entry: Path, stat: os.stat_result) -> dict[str, Any]:
+                return {"name": entry.name, "path": str(display_path / entry.name),
+                        "created_at": timestamp(created_time_ns(stat)),
+                        "modified_at": timestamp(int(stat.st_mtime_ns))}
+
+            file_rows = [{**common_row(entry, stat),
                           "media_type": classify(entry).value,
-                          "size": entry.stat().st_size} for entry in limited_files]
+                          "size": stat.st_size} for entry, stat in limited_files]
         except OSError as exc:
             raise RuntimeError(f"目录不可读或 NAS 暂时离线：{resolved}") from exc
         return {
             "path": str(display_path),
             "root": str(display_root),
             "parent": str(display_path.parent) if resolved != allowed else None,
-            "directories": [{"name": entry.name, "path": str(display_path / entry.name)}
-                            for entry in limited],
+            "directories": [common_row(entry, stat) for entry, stat in limited],
             "files": file_rows,
             "truncated": len(children) > len(limited) or len(media_files) > len(limited_files),
         }
