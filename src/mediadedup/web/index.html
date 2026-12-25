@@ -2,6 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
+  <meta http-equiv="x-dns-prefetch-control" content="off">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" content="#f5f7fb">
@@ -24,6 +25,7 @@
         <button data-page="settings" data-icon="settings"><span>设置</span></button>
         <button id="more" data-icon="more" aria-haspopup="dialog" aria-controls="more-dialog"><span>更多</span></button>
       </nav>
+      <button id="client-shortcut" data-icon="download" onclick="openWindowsClient()">Windows 客户端</button>
       <button class="server-state" onclick="navigate('settings')" title="查看服务器设置">
         <i id="status-dot"></i><span><b id="server-label">连接中</b><small id="server-address">—</small></span>
       </button>

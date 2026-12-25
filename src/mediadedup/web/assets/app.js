@@ -839,7 +839,114 @@ async function migrateRoot(){if(!confirm('迁移期间不能有运行任务。�
 async function clearAllAppData(){const first=confirm('这会清除 MediaDedup 的数据库、项目、特征、结果、缩略图和日志。\n不会删除媒体原文件。是否继续？');if(!first)return;const text=prompt('再次确认：请输入 CLEAR ALL DATA');if(text!=='CLEAR ALL DATA')return toast('确认文本不匹配，已取消',true);try{await api('/app-data/clear',{method:'POST',body:JSON.stringify({confirmation:text})});alert('应用数据已清除，请关闭并重启后端。');}catch(error){toast(error.message,true);}}
 
 function clientConnectionPanel(info){const current=info.server_url||location.origin,recent=(info.recent_servers||[]).map(url=>{const active=url===current;return `<div class="recent-server-row"><code>${esc(url)}</code>${active?'<span class="pill ok">当前</span>':''}<button class="small" data-url="${esc(url)}" onclick="testClientServer(this.dataset.url)">测试</button><button class="small primary" data-url="${esc(url)}" onclick="switchClientServer(this.dataset.url)" ${active?'disabled':''}>切换</button><button class="small danger" data-url="${esc(url)}" onclick="removeRecentServer(this.dataset.url)" ${active?'disabled':''}>删除</button></div>`;}).join('');return `<div id="client-connection-panel" class="panel server-switch-panel"><div class="panel-head"><div><h2>客户端连接</h2><small class="muted">当前连接：${esc(current)}</small></div>${info.embedded?'<span class="pill ok">Windows GUI</span>':'<span class="pill">Web 浏览器</span>'}</div>${info.embedded?`<div class="field"><label>服务器地址</label><div class="input-button-row"><input id="client-server-url" value="${esc(current)}" placeholder="例如 http://192.168.1.20:8765"><button onclick="testClientServer()">测试连接</button><button class="primary" onclick="switchClientServer()">切换连接</button></div></div><div class="recent-server-list">${recent||'<div class="muted">暂无其它最近服务器</div>'}</div>`:'<p class="section-help">浏览器当前连接由地址栏决定。如需切换服务器，请访问另一台后端的 URL。</p>'}</div>`;}
-async function renderClientConnectionPanel(){if(state.page!=='settings')return;const host=$('#content'),first=host&&host.firstElementChild;if(!host)return;let info={embedded:false,server_url:location.origin,recent_servers:[]};if(hasWindowsClientBridge())try{info=await window.pywebview.api.client_info();}catch(error){toast(error.message,true);}const template=document.createElement('template');template.innerHTML=clientConnectionPanel(info);const existing=$('#client-connection-panel');if(existing)existing.replaceWith(template.content.firstElementChild);else host.insertBefore(template.content.firstElementChild,first);}
+async function renderClientConnectionPanel() {
+  if (state.page !== 'settings') return;
+  const revision = state.renderRevision;
+  const release = await api('/client/windows').catch(() => null);
+  if (state.page !== 'settings' || revision !== state.renderRevision) return;
+  let info = {embedded:false, server_url:location.origin, recent_servers:[]};
+  if (window.pywebview?.api?.client_info) {
+    try { info = await window.pywebview.api.client_info(); }
+    catch (error) { toast(error.message, true); }
+  }
+  if (state.page !== 'settings' || revision !== state.renderRevision) return;
+  const template = document.createElement('template');
+  template.innerHTML = clientConnectionPanel(info) + windowsClientPanel(info, release);
+  $('#client-connection-panel')?.remove();
+  $('#windows-client-panel')?.remove();
+  $('#content').prepend(template.content);
+  const check = $('#check-windows-update');
+  if (check) check.onclick = () => checkWindowsUpdate(release);
+}
+
+function windowsClientPanel(info, release) {
+  const installed = info.embedded && info.client_version ? ` · 本机版本 ${esc(info.client_version)}` : '';
+  const browserHint = info.embedded && !info.report_downloads
+    ? '<p class="danger-note">当前客户端可能无法保存下载文件。请复制服务器地址，在浏览器中打开并下载。</p>' : '';
+  const localHint = /^(localhost|127\.\d+\.\d+\.\d+|\[::1\])$/.test(location.hostname)
+    ? '<p class="danger-note">当前地址仅指向本机。在其他电脑上使用时，请用服务器的局域网地址打开此页再下载配置。</p>' : '';
+  // Only the local API supplies links. No GitHub request is needed to show this panel.
+  const valid = typeof release?.release_url === 'string' && /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/releases$/.test(release.release_url)
+    && /^[\w.-]+\.zip$/.test(release.asset_name)
+    && release.download_url === `${release.release_url}/latest/download/${release.asset_name}`
+    && release.check_url === release.release_url.replace('github.com/', 'api.github.com/repos/') + '/latest';
+  return `<section id="windows-client-panel" class="panel" aria-labelledby="windows-client-title" tabindex="-1">
+    <div class="client-package">
+      <div class="client-title">
+        <span class="tile-icon">${icon('desktop')}</span>
+        <div><h2 id="windows-client-title">Windows 客户端</h2><small>${esc(release?.architecture || 'x64')} 绿色版${installed}</small></div>
+      </div>
+      ${valid ? `<a id="windows-download" href="${esc(release.download_url)}" target="_blank" rel="noreferrer noopener">${icon('download')}从 GitHub 下载 ZIP</a>` : ''}
+    </div>
+    ${valid ? `<div class="client-release">
+      <button class="text-button" id="check-windows-update">${icon('refresh')}检查最新版本</button>
+      <a id="windows-releases" href="${esc(release.release_url)}" target="_blank" rel="noreferrer noopener">版本记录</a>
+      <small id="windows-release-status" role="status">手动检查会连接 GitHub，浏览器可能发送当前站点地址。</small>
+    </div>` : '<p class="danger-note">暂时无法获取下载链接，请刷新页面重试。</p>'}
+    <div class="client-config">
+      <div>
+        <div class="client-address">
+          <strong>自动连接</strong><code>${esc(location.origin)}</code>
+          <button class="text-button" id="copy-server-url" onclick="copyServerUrl()">${icon('copy')}复制地址</button>
+        </div>
+        <small>解压 ZIP，将 client.toml 放在 MediaDedupClient.exe 同一目录，再启动客户端。</small>
+      </div>
+      <button id="download-client-config" onclick="downloadClientConfig()">${icon('download')}下载连接配置</button>
+    </div>
+    ${localHint}${browserHint}
+  </section>`;
+}
+
+async function checkWindowsUpdate(release) {
+  const button = $('#check-windows-update'), status = $('#windows-release-status');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10000);
+  button.disabled = true;
+  status.textContent = '正在检查 GitHub 最新版本…';
+  try {
+    const response = await fetch(release.check_url, {
+      credentials:'omit', referrerPolicy:'no-referrer', redirect:'error', cache:'no-store', signal:controller.signal
+    });
+    if (response.status === 404) {
+      status.textContent = '暂未找到公开版本，请稍后再试。';
+      return;
+    }
+    if (!response.ok) throw Error();
+    const latest = await response.json();
+    const tag = /^windows-v(\d+\.\d+\.\d+)$/.exec(latest.tag_name);
+    const asset = latest.assets.find(item => item.name === release.asset_name && (!item.state || item.state === 'uploaded'));
+    if (!tag || !asset) {
+      status.textContent = '最新发布中没有 Windows 客户端 ZIP，请查看版本记录。';
+      return;
+    }
+    const details = [`最新版本 ${tag[1]}`];
+    if (Number.isSafeInteger(asset.size) && asset.size > 0) details.push(size(asset.size));
+    const published = Date.parse(latest.published_at);
+    if (Number.isFinite(published)) details.push(`${new Date(published).toLocaleDateString('zh-CN')} 发布`);
+    status.textContent = details.join(' · ');
+  } catch (_) {
+    status.textContent = '暂时无法检查版本，仍可直接下载或查看版本记录。';
+  } finally {
+    clearTimeout(timer);
+    button.disabled = false;
+  }
+}
+
+async function copyServerUrl() {
+  try { await writeClipboard(location.origin); toast('已复制服务器地址'); }
+  catch (error) { toast(error.message, true); }
+}
+
+function downloadClientConfig() {
+  const config = `[client]\nserver_url = ${JSON.stringify(location.origin)}\n`;
+  const link = document.createElement('a');
+  link.download = 'client.toml';
+  link.href = URL.createObjectURL(new Blob([config], {type:'application/toml;charset=utf-8'}));
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
 async function testClientServer(serverUrl){const input=$('#client-server-url'),value=serverUrl||(input?input.value.trim():'');if(!value)return toast('请输入服务器地址',true);const result=await window.pywebview.api.test_server(value);toast(result.ok?`连接成功，服务端版本 ${result.server_version||'未知'}`:result.error,!result.ok);}
 async function switchClientServer(serverUrl){const input=$('#client-server-url'),value=serverUrl||(input?input.value.trim():'');if(!value)return toast('请输入服务器地址',true);if(!confirm(`切换到服务器 ${value}？\n当前页面会重新加载。`))return;const result=await window.pywebview.api.switch_server(value);if(!result.ok)return toast(result.error,true);location.replace(`${result.url}/?client_session=${Date.now()}`);}
 async function removeRecentServer(value){const result=await window.pywebview.api.remove_server(value);if(!result.ok)return toast(result.error,true);renderClientConnectionPanel();}
@@ -923,14 +1030,17 @@ async function render(options = {}) {
         if(mobile)mobile.scrollTop=Math.min(state.duplicateMobileScrollTop,Math.max(0,mobile.scrollHeight-mobile.clientHeight));
       });
     }
-    if (targetPage === 'settings') renderClientConnectionPanel();
+    if (targetPage === 'settings') await renderClientConnectionPanel();
   } catch (error) {
     if (revision === state.renderRevision && targetPage === state.page)
       updateContentSmoothly(`<div class="panel empty">加载失败：${esc(error.message)}</div>`, pageChanged);
   }
 }
 
-window.addEventListener('pywebviewready',()=>{if(['duplicates','incremental','errors'].includes(state.page))render({background:true,skipHealth:true});});
+window.addEventListener('pywebviewready', () => {
+  if (state.page === 'settings' && $('#client-connection-panel')) renderClientConnectionPanel();
+  if (['duplicates','incremental','errors'].includes(state.page)) render({background:true,skipHealth:true});
+});
 document.querySelectorAll('dialog').forEach(dialog => dialog.addEventListener('close', () => {
   const element = $('#toast');
   if (element && element.closest('dialog') === dialog) document.body.appendChild(element);

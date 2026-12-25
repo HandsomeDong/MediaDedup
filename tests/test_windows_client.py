@@ -19,6 +19,24 @@ def test_client_config_only_persists_backend_and_window_preferences(tmp_path: Pa
     assert "database" not in text and "media" not in text
 
 
+def test_minimal_downloaded_config_and_packaged_version(tmp_path: Path, monkeypatch) -> None:
+    path = tmp_path / "client.toml"
+    path.write_text('[client]\nserver_url = "https://nas.example:8443"\n', encoding="utf-8")
+    config = ClientConfig.load(path)
+    assert config == ClientConfig("https://nas.example:8443")
+    monkeypatch.setattr(windows_client.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(windows_client.sys, "_MEIPASS", str(tmp_path), raising=False)
+    (tmp_path / "client-version.txt").write_text("0.2.17\n", encoding="ascii")
+    assert WindowsClientBridge(config.server_url, config).client_info()["client_version"] == "0.2.17"
+
+
+def test_self_test_exits_before_loading_preferences_or_connecting(monkeypatch) -> None:
+    monkeypatch.setattr(windows_client.sys, "argv", ["client", "--self-test", "0.2.3"])
+    monkeypatch.setattr(windows_client, "_self_test", lambda version: 0 if version == "0.2.3" else 2)
+    monkeypatch.setattr(ClientConfig, "load", lambda: pytest.fail("unexpected config read"))
+    assert windows_client.main() == 0
+
+
 def test_client_config_path_is_portable_for_source_and_packaged_client(
         tmp_path: Path, monkeypatch) -> None:
     monkeypatch.delenv("MEDIADEDUP_CLIENT_CONFIG", raising=False)

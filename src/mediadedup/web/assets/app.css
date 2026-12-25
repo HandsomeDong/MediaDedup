@@ -121,8 +121,12 @@ nav button .icon {height:21px;width:21px}
 nav button.active {background:var(--tint);color:var(--blue);font-weight:650}
 .nav-divider {border-top:1px solid var(--line);margin:18px 12px}
 #more,nav .short,.mobile-server-state,.back-to-list,.touch-hint {display:none}
+#client-shortcut {
+  margin-top:auto;margin-bottom:10px;padding:11px 12px;gap:9px;min-height:44px;
+  color:var(--blue);background:var(--tint);border-color:transparent;border-radius:12px;
+}
 .server-state {
-  display:flex;gap:11px;align-items:center;justify-content:flex-start;margin-top:auto;
+  display:flex;gap:11px;align-items:center;justify-content:flex-start;
   padding:14px;border:0;border-radius:14px;background:var(--surface);text-align:left;min-height:72px;
 }
 .server-state i,.mobile-server-state i,.activity-dot {
@@ -309,6 +313,24 @@ header p {color:var(--muted);font-size:14px;margin-top:5px}
 .path-row+.field {margin-top:14px}
 .path-full {white-space:normal;overflow-wrap:anywhere;line-height:1.55;word-break:break-word}
 .server-switch-panel code {word-break:break-all}
+#windows-client-panel {scroll-margin-top:var(--gap)}
+.client-package,.client-config,.client-title,.client-address,.client-release {display:flex;align-items:center;gap:12px}
+.client-package,.client-config {justify-content:space-between}
+.client-config {border-top:1px solid var(--line);margin-top:12px;padding-top:12px}
+.client-config>div,.client-title>div {min-width:0;overflow-wrap:anywhere}
+.client-address,.client-release {flex-wrap:wrap;gap:4px 12px}
+.client-address code {color:var(--secondary);user-select:all}
+.client-release {margin-top:10px;font-size:13px}
+.client-release a {display:inline-flex;align-items:center;min-height:32px;color:var(--blue);text-decoration:none}
+.client-release a:hover {text-decoration:underline}
+#check-windows-update:disabled .icon {animation:rotate .8s linear infinite}
+#windows-download,#download-client-config {flex:none;min-width:180px}
+#windows-download {
+  display:inline-flex;justify-content:center;align-items:center;gap:7px;min-height:40px;padding:8px 14px;
+  font-weight:500;text-decoration:none;border-radius:10px;background:#345fe9;color:white;
+}
+#windows-download:hover {background:#234fd9}
+#windows-client-panel .danger-note {margin-top:12px}
 .recent-server-row {display:grid;grid-template-columns:minmax(0,1fr) auto auto auto auto;align-items:center;gap:8px}
 .root-status {margin-top:5px;font-size:12px;color:var(--muted)}
 .root-status.bad {color:var(--red)}
@@ -503,7 +525,7 @@ body:has(dialog[open]) {overflow:hidden}
     padding:6px max(8px,env(safe-area-inset-right)) env(safe-area-inset-bottom) max(8px,env(safe-area-inset-left));
     border:0;border-top:1px solid var(--line);box-shadow:0 -4px 18px #152c6406;
   }
-  .brand,.server-state,.nav-divider,nav button:is([data-page="errors"],[data-page="quarantine"],[data-page="settings"]),
+  .brand,.server-state,#client-shortcut,.nav-divider,nav button:is([data-page="errors"],[data-page="quarantine"],[data-page="settings"]),
   nav button:is([data-page="projects"],[data-page="incremental"])>span:not(.short) {display:none}
   nav {display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:0;margin:0 auto;width:100%;max-width:600px}
   nav button,#more {display:flex;flex-direction:column;justify-content:center;align-items:center;gap:5px;padding:4px 0;min-width:0;height:62px;border-radius:14px;font-size:12px;color:var(--muted);line-height:1.3}
@@ -742,6 +764,16 @@ body:has(dialog[open]) {overflow:hidden}
   .duplicate-list-panel .view-switch button {padding:5px}
   .duplicate-inspector .preview-grid {grid-template-columns:minmax(0,1fr)}
   .duplicate-inspector .preview-media {height:46vw}
+}
+@media(max-width:680px) {
+  .client-package,.client-config {align-items:stretch;flex-direction:column}
+  #windows-download,#download-client-config {min-height:44px}
+  .client-release {margin-top:4px;gap:0 18px}
+  #windows-release-status {flex-basis:100%}
+  .client-release a,.client-release button,.client-address button {min-height:40px}
+  .client-address {gap:0 8px}
+  .client-address code {flex-basis:100%;order:1;margin-bottom:6px}
+  #copy-server-url {margin-left:auto}
 }
 @media(max-width:350px) {
   .upload-hero p {font-size:12px}

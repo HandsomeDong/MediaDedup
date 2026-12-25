@@ -1,5 +1,7 @@
 from pathlib import Path
+from zipfile import ZipFile
 
+import pytest
 from PIL import Image
 
 
@@ -68,3 +70,29 @@ def test_custom_application_icon_is_used_by_web_and_windows_build() -> None:
     assert "__ASSET_VERSION__" in index
     assert "SetCurrentProcessExplicitAppUserModelID" in client
     assert '--icon "src\\mediadedup\\web\\assets\\app-icon.ico"' in build
+
+
+def test_windows_zip_only_packages_the_portable_build(tmp_path, monkeypatch) -> None:
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    from package_windows_client import ASSET_NAME, write_archive
+
+    staging = tmp_path / "stage"
+    (staging / "_internal").mkdir(parents=True)
+    (staging / "MediaDedupClient.exe").write_bytes(b"MZ")
+    (staging / "_internal" / "python311.dll").write_bytes(b"runtime")
+    (tmp_path / "client.toml").write_text("unrelated preferences", encoding="utf-8")
+    archive = tmp_path / ASSET_NAME
+    write_archive(staging, archive, "0.2.42")
+    with ZipFile(archive) as bundle:
+        assert set(bundle.namelist()) == {
+            "MediaDedupClient/MediaDedupClient.exe",
+            "MediaDedupClient/_internal/client-version.txt",
+            "MediaDedupClient/_internal/python311.dll",
+        }
+        assert bundle.read("MediaDedupClient/_internal/client-version.txt") == b"0.2.42\n"
+    for name in ("client.toml", "_internal/CLIENT.toml", "_internal/users.db", ".env", "unexpected.exe"):
+        extra = staging / name
+        extra.write_text("do not publish", encoding="utf-8")
+        with pytest.raises(ValueError, match="Unexpected file"):
+            write_archive(staging, archive, "0.2.42")
+        extra.unlink()

@@ -14,6 +14,7 @@ const symbols = {
   plus: 'M12 5v14M5 12h14',
   upload: 'M12 15V3m-5 5 5-5 5 5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4',
   download: 'M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4',
+  desktop: 'M4 3h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z M12 17v4M7 21h10',
   close: 'm6 6 12 12 M18 6 6 18',
   next: 'm9 5 7 7-7 7',
   arrow: 'M4 12h16M14 6l6 6-6 6',
@@ -65,6 +66,16 @@ function navigate(page, push = true) {
   return render();
 }
 
+async function openWindowsClient() {
+  if ($('#more-dialog').open) $('#more-dialog').close();
+  if (state.page !== 'settings' || !$('#windows-client-panel')) await navigate('settings');
+  const panel = $('#windows-client-panel');
+  if (panel) {
+    panel.focus({preventScroll:true});
+    panel.scrollIntoView({block:'start'});
+  }
+}
+
 function initWorkspace() {
   document.querySelectorAll('[data-icon]').forEach(button => {
     button.insertAdjacentHTML('afterbegin', icon(button.dataset.icon));
@@ -79,7 +90,7 @@ function initWorkspace() {
   };
   $('#more-actions').innerHTML = ['quarantine','errors','settings'].map(name =>
     `<button data-page="${name}">${icon(name === 'quarantine' ? 'shield' : name === 'errors' ? 'alert' : name)}${pages[name][0]}${icon('next')}</button>`
-  ).join('');
+  ).join('') + `<button id="mobile-client-shortcut" onclick="openWindowsClient()">${icon('download')}Windows 客户端${icon('next')}</button>`;
   $('#more').onclick = () => $('#more-dialog').showModal();
   $('#more-dialog').addEventListener('click', event => {
     const dialog = event.currentTarget;

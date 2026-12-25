@@ -24,6 +24,7 @@ from mediadedup.application import ApplicationServices
 from mediadedup.domain.storage import StorageState
 from mediadedup.runtime import create_services
 from mediadedup.version import SCHEMA_VERSION, SERVER_VERSION, feature_version_text
+from mediadedup.windows_release import windows_download_info
 
 
 def _translate_error(exc: BaseException) -> HTTPException:
@@ -58,6 +59,11 @@ def create_api_app(services: ApplicationServices | None = None, *, data_root: Pa
             response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
             response.headers["Pragma"] = "no-cache"
         return response
+
+    @app.get("/api/v1/client/windows")
+    def windows_client_download() -> dict[str, str]:
+        """Return static links without contacting GitHub or reading client preferences."""
+        return windows_download_info()
 
     @app.get("/api/v1/health/live")
     def liveness() -> dict[str, Any]:

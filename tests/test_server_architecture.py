@@ -40,6 +40,26 @@ def test_health_contract_and_project_api(tmp_path: Path) -> None:
     assert projects[0]["storage_state"] == "available"
 
 
+def test_windows_download_links_are_static_and_public(tmp_path: Path, monkeypatch) -> None:
+    def block_dns(*args, **kwargs):
+        raise AssertionError("Download metadata must work offline")
+
+    client = TestClient(create_api_app(data_root=tmp_path / "data", bootstrap_path=tmp_path / "bootstrap.toml"))
+    monkeypatch.setattr("socket.getaddrinfo", block_dns)
+    response = client.get("/api/v1/client/windows", headers={"host": "example.invalid:8765"})
+    assert response.status_code == 200
+    repo = "HandsomeDong/MediaDedup"
+    asset = "MediaDedupClient-Windows-x64.zip"
+    assert response.json() == {
+        "version": "0.2.1",
+        "architecture": "x64",
+        "asset_name": asset,
+        "download_url": f"https://github.com/{repo}/releases/latest/download/{asset}",
+        "release_url": f"https://github.com/{repo}/releases",
+        "check_url": f"https://api.github.com/repos/{repo}/releases/latest",
+    }
+
+
 def test_web_shell_and_settings_api(tmp_path: Path) -> None:
     services = create_services(data_root=tmp_path / "data", bootstrap_path=tmp_path / "bootstrap.toml")
     client = TestClient(create_api_app(services))

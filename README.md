@@ -64,7 +64,7 @@ run_client.bat
 docker compose up -d --build
 ```
 
-如果 GUI 与普通浏览器显示仍不一致，请先核对两者访问的是同一 IP 和端口。源码客户端需要重新运行 `run_client.bat`；已打包客户端若客户端桥接代码也有更新，需要重新执行打包脚本并替换旧 EXE。
+如果 GUI 与普通浏览器显示仍不一致，请先核对两者访问的是同一 IP 和端口。源码客户端需要重新运行 `run_client.bat`。如果更新涉及 Windows 原生功能，请下载新版 ZIP，完整解压并沿用原来的 `client.toml`。
 
 ## 数据目录与媒体目录
 
@@ -572,17 +572,29 @@ python3 scripts/generate_test_media.py test-media
 
 测试覆盖精确副本、重压缩、缩放、格式转换、裁剪、水印、边框、旋转、同主体不同画面反例、中文和空格路径、损坏媒体、扫描中文件消失、非媒体文件、超范围时间戳、离线根目录隔离与移除、项目相对路径回填与地址迁移、孤立媒体清理、统一错误迁移、连续多批项目追加、追加特征复用与项目结果归属、任务状态与恢复、未变化跳过、视频重编码/缩放/首尾增删/片段/轻微变速/竖屏裁剪、十万条模拟记录的有界候选查询和数据库迁移。临时上传测试还覆盖只读项目比对、同名文件、重压缩、视频、断传、取消、异常清理重试和重启后的残留清理。
 
-## Windows 打包
+## Windows 客户端下载
+
+从网页侧栏或手机的“更多”中打开“Windows 客户端”，也可以直接[下载 Windows x64 绿色版](https://github.com/HandsomeDong/MediaDedup/releases/latest/download/MediaDedupClient-Windows-x64.zip)。[版本记录](https://github.com/HandsomeDong/MediaDedup/releases)中提供各版本的 ZIP 和 SHA-256 校验文件。
+
+1. 在 Windows 上将 ZIP 完整解压到可写目录，保留 `MediaDedupClient.exe` 旁的 `_internal` 文件夹。运行绿色版无需安装 Python，内嵌窗口需要 Microsoft Edge WebView2 运行时。
+2. 如果希望自动连接这台服务器，请在新电脑上用浏览器打开 NAS 网页，点“下载连接配置”，将 `client.toml` 放在 EXE 旁。浏览器只把当前站点的协议、主机名和端口写入文件。也可以直接启动 EXE，在连接窗口输入服务器地址。
+3. 换版本时先关闭客户端，将新版解压到新目录，再复制原来的 `client.toml` 即可保留设置和最近连接。只连接自己信任的服务器。
+
+网页打开时无需访问 GitHub。“检查最新版本”会让浏览器向 GitHub 查询版本、日期及大小，跨站请求可能携带当前站点的 `Origin`。下载也由浏览器直连 GitHub。公开 ZIP 不含个人配置、连接历史或媒体库。NAS 无需存放 ZIP、配置 GitHub 令牌或新增 Docker 挂载。
+
+### 自动发布与本地打包
+
+推送到 `main` 时，[Windows client 工作流](.github/workflows/windows-client.yml)只在客户端源码、图标、构建脚本、依赖或工作流变动时运行。也可以在 GitHub Actions 中选择该工作流并在 `main` 手动运行。Windows 构建机会完整解压 ZIP，自检原生依赖、图标和版本。校验通过后另一个任务将 ZIP 和校验文件发布到 GitHub Releases。客户端版本 `0.2.N` 的 `N` 取工作流运行编号，与服务端版本独立。
+
+页面来自连接的后端。普通网页改动只需在 NAS 更新源码并执行 `docker compose up -d --build`。仅更新客户端时，已有的网页按钮会自动指向最新发布，无需重建容器。
+
+如需自行构建，请在安装了 64 位 Python 3.11 的 Windows 上执行以下命令。
 
 ```powershell
-scripts\build_windows_client.bat
+.\scripts\build_windows_client.bat
 ```
 
-该脚本会安装 Windows WebView 客户端依赖并生成 `dist\MediaDedupClient\MediaDedupClient.exe`。打包会使用专属 ICO，并携带 Web favicon/标题栏资源；源码运行、PyInstaller 运行和任务栏使用同一套图标。Windows GUI 的设置页可测试、切换服务器并保存最近 10 个成功地址；切换失败时仍保留原服务器。
-
-客户端本身不内置业务页面，它始终加载所连接后端提供的 Web 界面。更新服务端页面时通常只需更新并重启后端；只有 `windows_client.py`、图标或客户端打包配置变化时才需要重新构建 EXE。
-
-如需查看完整命令，可直接打开 `scripts\build_windows_client.bat`。后端仍推荐使用源码、虚拟环境或 Docker 独立部署。
+脚本使用独立的 `build\windows-venv` 环境，输出 `dist\MediaDedupClient-Windows-x64.zip` 和同名 `.sha256` 文件。本地运行不会发布到 GitHub，也不会覆盖以前解压的客户端目录。
 
 FFmpeg 可以由用户安装并加入 `PATH`，也可以在确认许可证后随部署包提供。
 

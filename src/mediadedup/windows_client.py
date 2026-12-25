@@ -16,6 +16,14 @@ from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
 from urllib.parse import urlparse
 
+from mediadedup.windows_release import SOURCE_VERSION
+
+
+def client_version() -> str:
+    if getattr(sys, "frozen", False):
+        return (Path(sys._MEIPASS) / "client-version.txt").read_text(encoding="ascii").strip()
+    return SOURCE_VERSION
+
 
 def client_config_path() -> Path:
     override = os.environ.get("MEDIADEDUP_CLIENT_CONFIG")
@@ -185,7 +193,7 @@ class WindowsClientBridge:
 
     def client_info(self) -> dict[str, object]:
         recent = self.config.recent_servers if self.config else [self.server_url]
-        return {"embedded": True, "server_url": self.server_url,
+        return {"embedded": True, "server_url": self.server_url, "client_version": client_version(),
                 "recent_servers": list(recent), "report_downloads": True}
 
     def test_server(self, value: str) -> dict[str, object]:
@@ -306,11 +314,30 @@ def open_client(config: ClientConfig) -> str:
     return "browser"
 
 
+def _self_test(expected_version: str) -> int:
+    """Load the native dependencies without opening a window or touching client.toml."""
+    try:
+        import ssl
+        import tkinter
+        from webview.platforms import edgechromium
+
+        packaged_asset("app-icon.ico")
+        packaged_asset("app-icon.png")
+        if not ssl.OPENSSL_VERSION or not tkinter.TclVersion or edgechromium.renderer != "edgechromium":
+            return 1
+        return 0 if client_version() == expected_version else 2
+    except Exception:
+        return 1
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="MediaDedup Windows 轻量客户端")
     parser.add_argument("--server", help="后端地址，例如 http://192.168.1.20:8765")
     parser.add_argument("--browser", action="store_true", help="强制使用系统浏览器")
+    parser.add_argument("--self-test", metavar="VERSION", help="验证打包依赖与版本后退出")
     args = parser.parse_args()
+    if args.self_test is not None:
+        return _self_test(args.self_test)
     config = ClientConfig.load()
     if args.server:
         config.server_url = normalize_server_url(args.server)

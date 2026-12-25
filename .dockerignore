@@ -1,5 +1,8 @@
 .git
 .gitignore
+.github
+.env
+client.toml
 .pytest_cache
 .venv
 __pycache__
