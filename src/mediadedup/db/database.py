@@ -46,20 +46,25 @@ class Database:
         return connection
 
     def migrate(self) -> None:
-        migration_dir = Path(__file__).parent / "migrations"
         with self.connect() as connection:
-            connection.execute("CREATE TABLE IF NOT EXISTS schema_migration (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)")
-            applied = {row[0] for row in connection.execute("SELECT version FROM schema_migration")}
-            for file in sorted(migration_dir.glob("[0-9][0-9][0-9]_*.sql")):
-                version = int(file.name.split("_", 1)[0])
-                if version in applied:
-                    continue
-                script = file.read_text(encoding="utf-8")
-                try:
-                    connection.executescript(f"BEGIN IMMEDIATE;\n{script}\nINSERT INTO schema_migration(version) VALUES ({version});\nCOMMIT;")
-                except Exception:
-                    connection.rollback()
-                    raise
+            self.migrate_connection(connection)
+
+    @staticmethod
+    def migrate_connection(connection: sqlite3.Connection) -> None:
+        """Use the same feature schema for the library and in-memory upload indexes."""
+        migration_dir = Path(__file__).parent / "migrations"
+        connection.execute("CREATE TABLE IF NOT EXISTS schema_migration (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)")
+        applied = {row[0] for row in connection.execute("SELECT version FROM schema_migration")}
+        for file in sorted(migration_dir.glob("[0-9][0-9][0-9]_*.sql")):
+            version = int(file.name.split("_", 1)[0])
+            if version in applied:
+                continue
+            script = file.read_text(encoding="utf-8")
+            try:
+                connection.executescript(f"BEGIN IMMEDIATE;\n{script}\nINSERT INTO schema_migration(version) VALUES ({version});\nCOMMIT;")
+            except Exception:
+                connection.rollback()
+                raise
 
     @contextlib.contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
@@ -458,6 +463,18 @@ class Database:
                 normalized_relative_path=excluded.normalized_relative_path,
                 last_seen_at=CURRENT_TIMESTAMP""",
                 (project_id, media_id, job_id, relative, normalized))
+
+    @staticmethod
+    def available_project_path(con: sqlite3.Connection, project_id: int, media_id: int) -> Path:
+        """Resolve a current membership without falling back to another project."""
+        row = con.execute("""SELECT COALESCE(project_path(p.path, pm.relative_path), m.path)
+            FROM scan_project_media pm JOIN scan_project p ON p.id=pm.project_id
+            JOIN media_item m ON m.id=pm.media_id
+            WHERE pm.project_id=? AND pm.media_id=? AND pm.is_available=1""",
+            (project_id, media_id)).fetchone()
+        if row is None:
+            raise KeyError(media_id)
+        return Path(row[0])
 
     def resolve_media_path(self, media_id: int, project_id: int | None = None) -> Path:
         with self.connect() as con:

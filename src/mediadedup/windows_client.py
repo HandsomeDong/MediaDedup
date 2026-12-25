@@ -186,7 +186,7 @@ class WindowsClientBridge:
     def client_info(self) -> dict[str, object]:
         recent = self.config.recent_servers if self.config else [self.server_url]
         return {"embedded": True, "server_url": self.server_url,
-                "recent_servers": list(recent)}
+                "recent_servers": list(recent), "report_downloads": True}
 
     def test_server(self, value: str) -> dict[str, object]:
         try:
@@ -280,8 +280,12 @@ def open_client(config: ClientConfig) -> str:
             # an updated server cannot accidentally execute an older app.js bundle.
             client_url = f"{url}/?client_session={uuid.uuid4().hex}"
             bridge = WindowsClientBridge(url, config, client_config_path())
+            # WebView2 otherwise silently cancels the browser's CSV export.
+            # Its download handler opens the native Save As dialog. A remote
+            # page never receives a bridge method capable of writing a path.
+            webview.settings["ALLOW_DOWNLOADS"] = True
             webview.create_window("MediaDedup", client_url, width=config.width, height=config.height,
-                                  min_size=(960, 640), background_color="#08101c",
+                                  min_size=(960, 640), background_color="#f5f7fb",
                                   js_api=bridge)
             try:
                 import ctypes

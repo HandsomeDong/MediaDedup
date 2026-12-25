@@ -9,6 +9,7 @@ from mediadedup.config import MatchingConfig
 from mediadedup.features.hashing import hamming, hash_segments
 from mediadedup.features.video import VideoFeatures, unpack_crop_hashes, unpack_timestamps, unpack_u64s
 from mediadedup.models import MatchResult
+from mediadedup.matching.probe import PROBE_ID, candidate_file
 from mediadedup.matching.recommendation import recommend_keep
 from mediadedup.platform import normalize_path
 
@@ -155,18 +156,25 @@ class VideoMatcher:
                 rows = con.execute("""SELECT m.id FROM media_item m JOIN scan_project_media pm ON pm.media_id=m.id
                     WHERE pm.project_id=? AND pm.is_available=1 AND m.quick_signature=? AND m.id<>?""",
                     (target_project_id, quick_signature, media_id))
-            ids.extend(int(row[0]) for row in rows)
+            if media_id == PROBE_ID:
+                # In uploads, prioritize byte matches within the existing budget.
+                ids = [int(row[0]) for row in rows.fetchmany(self.config.video_candidate_limit)] + ids
+            else:
+                ids.extend(int(row[0]) for row in rows)
         results: list[MatchResult] = []
         for candidate_id in list(dict.fromkeys(ids))[:self.config.video_candidate_limit]:
-            row = con.execute("""SELECT f.*,m.duration_ms,m.full_hash,m.width,m.height,m.bitrate,m.fps,m.path FROM video_feature f
+            row = con.execute("""SELECT f.*,m.duration_ms,m.quick_signature,m.full_hash,m.width,m.height,m.bitrate,m.fps,m.path FROM video_feature f
                                  JOIN media_item m ON m.id=f.media_id WHERE media_id=?""", (candidate_id,)).fetchone()
             if not row:
                 continue
+            path, digest = (candidate_file(con, row, target_project_id, quick_signature)
+                            if media_id == PROBE_ID else (Path(row["path"]), row["full_hash"]))
             if (not self.config.compare_same_directory_files and current_path is not None
-                    and normalize_path(current_path.parent) == normalize_path(Path(row["path"]).parent)):
+                    and normalize_path(current_path.parent) == normalize_path(path.parent)):
                 continue
-            if full_hash is not None and row["full_hash"] == full_hash:
-                recommended, reason = recommend_keep(con, media_id, candidate_id, "video")
+            if full_hash is not None and digest == full_hash:
+                recommended, reason = (recommend_keep(con, media_id, candidate_id, "video")
+                                       if media_id != PROBE_ID else (None, None))
                 results.append(MatchResult(media_id, candidate_id, "exact", 1.0, "byte_identical", "完整 SHA-256 相同",
                                            coverage_ratio=1.0, time_scale_ratio=1.0, average_frame_similarity=1.0,
                                            recommendation_media_id=recommended, recommendation_reason=reason))
@@ -204,7 +212,8 @@ class VideoMatcher:
             evidence = (f"单调序列匹配 {alignment.matched} 帧；覆盖率 {alignment.coverage_ratio:.0%}；"
                         f"时间缩放 {alignment.time_scale_ratio:.3f}；平均帧相似度 {alignment.average_similarity:.0%}；"
                         f"计算单元 {alignment.evaluated_cells}")
-            recommended, reason = recommend_keep(con, media_id, candidate_id, "video")
+            recommended, reason = (recommend_keep(con, media_id, candidate_id, "video")
+                                   if media_id != PROBE_ID else (None, None))
             results.append(MatchResult(media_id, candidate_id, level, alignment.score, duplicate_type, evidence,
                                        alignment.left_range, alignment.right_range,
                                        coverage_ratio=alignment.coverage_ratio,

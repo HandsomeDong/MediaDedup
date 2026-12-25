@@ -46,9 +46,19 @@ def _fraction(value: str | None) -> float | None:
     return float(numerator) / float(denominator or 1)
 
 
+def _input_options(path: Path) -> list[str]:
+    # Temporary uploads are always named *.upload. Do not let FFmpeg
+    # interpret a disguised playlist or redirect it to a network resource.
+    if path.suffix == ".upload":
+        return ["-protocol_whitelist", "file", "-format_whitelist",
+                "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,asf,flv,mpegts"]
+    return []
+
+
 def probe_video(path: Path) -> dict[str, object]:
     _, ffprobe = detect_ffmpeg()
-    result = _run([ffprobe, "-v", "error", "-print_format", "json", "-show_streams", "-show_format", str(path)])
+    result = _run([ffprobe, "-v", "error", "-print_format", "json", "-show_streams", "-show_format",
+                   *_input_options(path), str(path)])
     data = json.loads(result.stdout.decode("utf-8", errors="replace"))
     video = next((stream for stream in data.get("streams", []) if stream.get("codec_type") == "video"), None)
     if not video:
@@ -90,7 +100,7 @@ def scene_change_timestamps(path: Path, threshold: float = 0.32, max_candidates:
     ffmpeg, _ = detect_ffmpeg()
     filter_value = f"scale=160:-2,select=gt(scene\\,{threshold:.4f}),showinfo"
     try:
-        result = _run([ffmpeg, "-v", "info", "-i", str(path), "-an", "-vf", filter_value,
+        result = _run([ffmpeg, "-v", "info", *_input_options(path), "-i", str(path), "-an", "-vf", filter_value,
                        "-vsync", "vfr", "-f", "null", "-"], timeout=600)
     except subprocess.CalledProcessError as exc:
         stderr = exc.stderr
@@ -120,7 +130,7 @@ def merge_sample_timestamps(uniform: list[int], scenes: list[int], max_frames: i
 
 
 def _frame_at(ffmpeg: str, path: Path, timestamp_ms: int) -> np.ndarray:
-    result = _run([ffmpeg, "-v", "error", "-ss", f"{timestamp_ms / 1000:.3f}", "-i", str(path),
+    result = _run([ffmpeg, "-v", "error", "-ss", f"{timestamp_ms / 1000:.3f}", *_input_options(path), "-i", str(path),
                    "-frames:v", "1", "-vf", "scale=160:160:force_original_aspect_ratio=decrease",
                    "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"], timeout=60)
     if not result.stdout:

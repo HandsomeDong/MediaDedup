@@ -14,6 +14,7 @@ from mediadedup.features.local_image import (LocalVerification, PreparedLocalIma
                                               prepare_local_features,
                                               verify_prepared_local_features)
 from mediadedup.models import MatchResult
+from mediadedup.matching.probe import PROBE_ID, candidate_file
 from mediadedup.matching.recommendation import recommend_keep
 from mediadedup.platform import normalize_path
 
@@ -35,6 +36,7 @@ class ImageCandidate:
     score: ImageScore
     bucket_hits: int
     exact: bool
+    path: Path
 
 
 def score_image(left: ImageFeatures, row: sqlite3.Row) -> ImageScore:
@@ -105,7 +107,11 @@ class ImageMatcher:
                 rows = con.execute("""SELECT m.id FROM media_item m JOIN scan_project_media pm ON pm.media_id=m.id
                     WHERE pm.project_id=? AND pm.is_available=1 AND m.quick_signature=? AND m.id<>?""",
                     (target_project_id, quick_signature, media_id))
-            quick_ids = [int(row[0]) for row in rows]
+            # Unbounded identical-file pairs could overwhelm a browser when
+            # thousands of copies are selected. The scanner keeps its original
+            # recall policy, while a temporary probe uses the candidate budget.
+            quick_ids = [int(row[0]) for row in (
+                rows.fetchmany(self.config.image_candidate_limit) if media_id == PROBE_ID else rows)]
 
         # Exact-signature candidates take priority. Pull additional bucket candidates
         # so same-directory exclusions do not consume the balanced candidate budget.
@@ -114,21 +120,25 @@ class ImageMatcher:
         quick_id_set = set(quick_ids)
         bucket_candidate_count = 0
         for candidate_id in ids:
+            if media_id == PROBE_ID and len(candidates) >= self.config.image_candidate_limit:
+                break
             row = con.execute(
                 """SELECT f.*,m.quick_signature,m.full_hash,m.width,m.height,m.path FROM image_feature f
                    JOIN media_item m ON m.id=f.media_id WHERE f.media_id=?""", (candidate_id,)).fetchone()
             if not row:
                 continue
+            path, digest = (candidate_file(con, row, target_project_id, quick_signature)
+                            if media_id == PROBE_ID else (Path(row["path"]), row["full_hash"]))
             if (not self.config.compare_same_directory_files and current_path is not None
-                    and normalize_path(current_path.parent) == normalize_path(Path(row["path"]).parent)):
+                    and normalize_path(current_path.parent) == normalize_path(path.parent)):
                 continue
             if candidate_id not in quick_id_set:
                 if bucket_candidate_count >= self.config.image_candidate_limit:
                     break
                 bucket_candidate_count += 1
-            exact = full_hash is not None and row["full_hash"] is not None and full_hash == row["full_hash"]
+            exact = full_hash is not None and full_hash == digest
             candidates.append(ImageCandidate(candidate_id, row, score_image(feature, row),
-                                              hit_counts.get(candidate_id, 0), exact))
+                                              hit_counts.get(candidate_id, 0), exact, path))
 
         eligible = [candidate for candidate in candidates if not candidate.exact
                     and candidate.score.score >= self.config.image_visually_similar_score]
@@ -146,7 +156,7 @@ class ImageMatcher:
                 try:
                     if prepared_current is None:
                         prepared_current = prepare_local_features(current_path, self.config)
-                    prepared_candidate = prepare_local_features(Path(row["path"]), self.config)
+                    prepared_candidate = prepare_local_features(candidate.path, self.config)
                     local = verify_prepared_local_features(prepared_current, prepared_candidate, self.config)
                 except (OSError, ValueError, cv2.error):
                     local = None
@@ -172,7 +182,7 @@ class ImageMatcher:
                             f"内点凸包 {min(local.left_inlier_hull_ratio, local.right_inlier_hull_ratio):.0%}，"
                             f"网格覆盖 {min(local.left_grid_cells, local.right_grid_cells)}/16，"
                             f"主体结构 {local.content_similarity:.0%}，局部差异 {local.watermark_score:.0%}")
-                if duplicate_type == "watermark_or_local_edit":
+                if media_id != PROBE_ID and duplicate_type == "watermark_or_local_edit":
                     con.execute("""UPDATE media_quality SET watermark_score=MAX(watermark_score,?),updated_at=CURRENT_TIMESTAMP
                                    WHERE media_id=?""", (local.watermark_score, media_id))
             elif (local and local.transform_type in {"shared_corner_overlay", "localized_match_only"}
@@ -191,7 +201,8 @@ class ImageMatcher:
                 evidence = f"仅画面相似，低置信度；综合分数 {score.score:.2f}"
             else:
                 continue
-            recommended, reason = recommend_keep(con, media_id, candidate_id, "image")
+            recommended, reason = (recommend_keep(con, media_id, candidate_id, "image")
+                                   if media_id != PROBE_ID else (None, None))
             results.append(MatchResult(media_id, candidate_id, level, value, duplicate_type, evidence,
                                        local_inlier_count=local.inlier_count if local else None,
                                        local_inlier_ratio=local.inlier_ratio if local else None,

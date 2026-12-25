@@ -273,3 +273,12 @@ def test_web_shell_uses_content_fingerprint_and_disables_stale_cache(tmp_path: P
     asset = client.get("/assets/app.js")
     assert asset.status_code == 200
     assert asset.headers["cache-control"].startswith("no-store")
+
+    version = client.app.state.web_asset_version
+    for name in ("uploads.js", "workspace.js"):
+        assert f"/assets/{name}?v={version}" in page.text
+        script = client.get(f"/assets/{name}")
+        assert script.status_code == 200 and script.headers["cache-control"].startswith("no-store")
+    assert client.get("/assets/media-scan.svg").headers["content-type"].startswith("image/svg+xml")
+    assert 'id="local-files" type="file" multiple' in page.text
+    assert 'id="local-folder" type="file" webkitdirectory' in page.text

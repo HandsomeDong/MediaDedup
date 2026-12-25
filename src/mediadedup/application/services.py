@@ -26,6 +26,7 @@ from mediadedup.services.inventory import classify
 from mediadedup.services.recycle_bin import RecycleBinService
 from mediadedup.services.quarantine import QuarantineService
 from mediadedup.services.thumbnails import ThumbnailCache
+from mediadedup.services.upload_checks import UploadChecks
 from mediadedup.services.app_data_reset import AppDataResetService
 from mediadedup.models import MediaType
 from mediadedup.domain.storage import StorageProbe, StorageState
@@ -359,12 +360,13 @@ class ResultApplicationService:
         return self.thumbnails.get(self.db.resolve_media_path(media_id),
                                    (min(width, 1280), min(height, 960)), blurred, timestamp)
 
-    def media_content(self, media_id: int) -> Path:
+    def media_content(self, media_id: int, project_id: int | None = None) -> Path:
         with self.db.connect() as con:
             row = con.execute("SELECT id FROM media_item WHERE id=? AND is_available=1", (media_id,)).fetchone()
-        if not row:
-            raise KeyError(media_id)
-        path = self.db.resolve_media_path(media_id)
+            if not row:
+                raise KeyError(media_id)
+            path = (self.db.available_project_path(con, project_id, media_id)
+                    if project_id is not None else self.db.resolve_media_path(media_id))
         if not path.is_file():
             raise FileNotFoundError(path)
         return path
@@ -714,6 +716,7 @@ class ApplicationServices:
         self.results = ResultApplicationService(database, config, self.recycle_bin,
                                                 self.quarantine, self.thumbnails)
         self.tasks = TaskApplicationService(database, config, self.storage)
+        self.uploads = UploadChecks(database, config, layout.temp)
         self.data_migration = DataMigrationService(bootstrap)
         self.data_reset = AppDataResetService(config, layout.root)
 

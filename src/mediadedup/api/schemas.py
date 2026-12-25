@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pydantic import BaseModel, Field
 
+from mediadedup.services.upload_checks import MAX_FILES
+
 
 class ProjectCreate(BaseModel):
     name: str = Field(min_length=1, max_length=120)
@@ -23,6 +25,12 @@ class DataRootRequest(BaseModel):
 class PathsRequest(BaseModel):
     paths: list[str] = Field(min_length=1)
     confirm_permanent: bool = False
+
+
+class UploadCheckRequest(BaseModel):
+    project_id: int | None = Field(default=None, gt=0)
+    compare_within: bool = True
+    file_count: int = Field(ge=1, le=MAX_FILES)
 
 
 class IdsRequest(BaseModel):

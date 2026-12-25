@@ -107,6 +107,8 @@ def test_embedded_client_uses_fresh_private_webview_session(monkeypatch) -> None
     calls: dict[str, object] = {}
 
     class FakeWebview:
+        settings = {"ALLOW_DOWNLOADS": False}
+
         @staticmethod
         def create_window(_title, url, **kwargs):
             calls["url"] = url
@@ -118,6 +120,8 @@ def test_embedded_client_uses_fresh_private_webview_session(monkeypatch) -> None
 
     monkeypatch.setitem(__import__("sys").modules, "webview", FakeWebview)
     assert open_client(ClientConfig("http://nas.local:8765")) == "webview2"
+    assert FakeWebview.settings["ALLOW_DOWNLOADS"] is True
+    assert calls["window"]["js_api"].client_info()["report_downloads"] is True
     assert str(calls["url"]).startswith("http://nas.local:8765/?client_session=")
     assert calls["start"]["gui"] == "edgechromium"
     assert calls["start"]["private_mode"] is True

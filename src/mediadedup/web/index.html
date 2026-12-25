@@ -2,8 +2,9 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="color-scheme" content="dark">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#f5f7fb">
   <title>MediaDedup</title>
   <link rel="icon" type="image/png" href="/assets/app-icon.png">
   <link rel="stylesheet" href="/assets/app.css?v=__ASSET_VERSION__">
@@ -11,29 +12,49 @@
 <body>
   <div class="shell">
     <aside>
-      <div class="brand"><img class="mark" src="/assets/app-icon.png" alt="MediaDedup 图标"><div><b>MediaDedup</b><small>本地媒体智能查重</small></div></div>
-      <nav id="nav">
-        <button data-page="dashboard" class="active">仪表盘</button>
-        <button data-page="projects">扫描项目</button>
-        <button data-page="incremental">增量查重</button>
-        <button data-page="duplicates">重复组</button>
-        <button data-page="quarantine">隔离区</button>
-        <button data-page="errors">错误记录</button>
-        <button data-page="settings">设置</button>
+      <div class="brand"><img class="mark" src="/assets/app-icon.png" alt=""><b>MediaDedup</b></div>
+      <nav id="nav" aria-label="主导航">
+        <button data-page="dashboard" data-icon="dashboard" class="active" aria-current="page"><span>概览</span></button>
+        <button data-page="projects" data-icon="folder"><span>扫描项目</span><span class="short">项目</span></button>
+        <button data-page="incremental" data-icon="scan"><span>增量查重</span><span class="short">查重</span></button>
+        <button data-page="duplicates" data-icon="layers"><span>重复组</span></button>
+        <div class="nav-divider"></div>
+        <button data-page="quarantine" data-icon="shield"><span>隔离区</span></button>
+        <button data-page="errors" data-icon="alert"><span>错误记录</span></button>
+        <button data-page="settings" data-icon="settings"><span>设置</span></button>
+        <button id="more" data-icon="more" aria-haspopup="dialog" aria-controls="more-dialog"><span>更多</span></button>
       </nav>
-      <div class="server-state"><i id="status-dot"></i><span><b id="server-label">正在连接后端…</b><small id="server-address">—</small></span></div>
+      <button class="server-state" onclick="navigate('settings')" title="查看服务器设置">
+        <i id="status-dot"></i><span><b id="server-label">连接中</b><small id="server-address">—</small></span>
+      </button>
     </aside>
     <main>
-      <header><div><h1 id="title">仪表盘</h1><p id="subtitle">媒体库状态与后台任务概览</p></div><div class="header-tools"><div class="mobile-server-state"><i id="mobile-status-dot"></i><span><b id="mobile-server-label">连接中</b><small id="mobile-server-address">—</small></span></div><button class="ghost" id="refresh" aria-label="刷新当前页面">刷新</button></div></header>
-      <div id="storage-banner" class="banner hidden"></div>
-      <section id="content" aria-live="polite"></section>
+      <header>
+        <div><h1 id="title">媒体概览</h1><p id="subtitle"></p></div>
+        <div class="header-tools">
+          <button class="mobile-server-state" onclick="navigate('settings')" aria-label="查看服务器设置"><i id="mobile-status-dot"></i><span><b id="mobile-server-label">连接中</b><small id="mobile-server-address">—</small></span></button>
+          <button class="icon-button" id="theme" data-icon="moon" aria-label="切换外观" title="切换外观"></button>
+          <button class="icon-button" id="refresh" data-icon="refresh" aria-label="刷新当前页面" title="刷新当前页面"></button>
+        </div>
+      </header>
+      <div id="storage-banner" class="banner hidden" role="status"></div>
+      <section id="content"></section>
     </main>
   </div>
+  <input id="local-files" type="file" multiple hidden>
+  <input id="local-folder" type="file" webkitdirectory multiple hidden>
   <div id="toast" class="toast"></div>
+  <dialog id="more-dialog" aria-labelledby="more-title">
+    <div class="panel-head"><h2 id="more-title">更多</h2><button class="icon-button" data-icon="close" aria-label="关闭" onclick="this.closest('dialog').close()"></button></div>
+    <div id="more-actions"></div>
+  </dialog>
+  <dialog id="upload-preview" class="compare-dialog" aria-labelledby="upload-preview-title"></dialog>
   <dialog id="compare-dialog" class="compare-dialog"><div id="compare-content"></div><button class="ghost dialog-close" onclick="closeComparison()">关闭对比</button></dialog>
   <dialog id="project-dialog" class="compare-dialog project-dialog"><div id="project-dialog-content"></div></dialog>
   <dialog id="incremental-picker-dialog" class="compare-dialog project-dialog"><div id="incremental-picker-content"></div></dialog>
   <dialog id="project-action-picker-dialog" class="compare-dialog project-dialog"><div id="project-action-picker-content"></div></dialog>
+  <script src="/assets/workspace.js?v=__ASSET_VERSION__"></script>
+  <script src="/assets/uploads.js?v=__ASSET_VERSION__"></script>
   <script src="/assets/app.js?v=__ASSET_VERSION__"></script>
 </body>
 </html>

@@ -19,6 +19,7 @@ from mediadedup.api.schemas import (ConfirmationRequest, DataRootRequest, Exclus
                                     PermanentDeleteConfirmation,
                                     ProjectRelocate, ProjectRename, SettingsUpdate,
                                     SingleMatchSideRequest)
+from mediadedup.api.upload_checks import register_upload_routes, upload_lifespan
 from mediadedup.application import ApplicationServices
 from mediadedup.domain.storage import StorageState
 from mediadedup.runtime import create_services
@@ -36,12 +37,13 @@ def _translate_error(exc: BaseException) -> HTTPException:
 def create_api_app(services: ApplicationServices | None = None, *, data_root: Path | None = None,
                    bootstrap_path: Path | None = None) -> FastAPI:
     services = services or create_services(bootstrap_path=bootstrap_path, data_root=data_root)
-    app = FastAPI(title="MediaDedup Server", version=SERVER_VERSION,
-                  description="本地媒体查重服务；不会上传媒体内容。")
+    app = FastAPI(title="MediaDedup Server", version=SERVER_VERSION, lifespan=upload_lifespan,
+                  description="项目扫描和临时上传均在当前服务器分析，不向第三方发送媒体。")
     app.state.services = services
+    register_upload_routes(app, services.uploads)
     web_root = Path(__file__).resolve().parents[1] / "web"
     asset_hasher = hashlib.sha256()
-    for asset_name in ("app.css", "app.js", "app-icon.png"):
+    for asset_name in ("app.css", "app.js", "workspace.js", "uploads.js", "media-scan.svg", "app-icon.png"):
         asset_hasher.update((web_root / "assets" / asset_name).read_bytes())
     web_asset_version = asset_hasher.hexdigest()[:16]
     index_html = (web_root / "index.html").read_text(encoding="utf-8").replace(
@@ -52,7 +54,7 @@ def create_api_app(services: ApplicationServices | None = None, *, data_root: Pa
     @app.middleware("http")
     async def prevent_stale_web_client_assets(request: Request, call_next):
         response = await call_next(request)
-        if not request.url.path.startswith("/api/"):
+        if not request.url.path.startswith("/api/") or request.url.path.startswith("/api/v1/upload-checks"):
             response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
             response.headers["Pragma"] = "no-cache"
         return response
@@ -393,9 +395,9 @@ def create_api_app(services: ApplicationServices | None = None, *, data_root: Pa
             raise _translate_error(exc) from exc
 
     @app.get("/api/v1/media/{media_id}/content")
-    def media_content(media_id: int):
+    def media_content(media_id: int, project_id: int | None = None):
         try:
-            return FileResponse(services.results.media_content(media_id))
+            return FileResponse(services.results.media_content(media_id, project_id))
         except BaseException as exc:
             raise _translate_error(exc) from exc
 
@@ -601,7 +603,8 @@ def create_api_app(services: ApplicationServices | None = None, *, data_root: Pa
     @app.post("/api/v1/data-root/migrate")
     def migrate_root(body: DataRootRequest) -> dict[str, Any]:
         try:
-            return services.data_migration.migrate(Path(body.path), active_tasks=services.tasks.active_count())
+            return services.data_migration.migrate(
+                Path(body.path), active_tasks=services.tasks.active_count() + services.uploads.active_count())
         except BaseException as exc:
             raise _translate_error(exc) from exc
 
@@ -614,7 +617,7 @@ def create_api_app(services: ApplicationServices | None = None, *, data_root: Pa
     def clear_app_data(body: ConfirmationRequest) -> dict[str, Any]:
         if body.confirmation != "CLEAR ALL DATA":
             raise HTTPException(409, "确认文本不匹配")
-        if services.tasks.active_count():
+        if services.tasks.active_count() or services.uploads.active_count():
             raise HTTPException(409, "扫描任务运行中，不能清除数据")
         services.database.close()
         try:
