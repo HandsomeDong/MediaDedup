@@ -1,0 +1,54 @@
+name: Verify public Windows download
+
+on:
+  workflow_run:
+    workflows: [Windows client]
+    types: [completed]
+    branches: [main]
+  push:
+    branches: [main]
+    paths: ['.github/workflows/verify-windows-download.yml']
+  workflow_dispatch:
+
+# Exercise the same public URLs as a new PC. No checkout, credentials or repository access.
+permissions: {}
+
+jobs:
+  verify:
+    if: >-
+      github.repository == 'HandsomeDong/MediaDedup' && github.ref == 'refs/heads/main' &&
+      (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check the public API, anonymous download, archive and portable EXE
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repo = 'HandsomeDong/MediaDedup'
+          $file = 'MediaDedupClient-Windows-x64.zip'
+          $base = "https://github.com/$repo/releases/latest/download"
+          $api = Invoke-WebRequest "https://api.github.com/repos/$repo/releases/latest" -Headers @{Origin='http://127.0.0.1:8765'} -MaximumRetryCount 2
+          if ($api.Headers['Access-Control-Allow-Origin'] -notcontains '*') { throw 'Browser API access unavailable' }
+          $release = $api.Content | ConvertFrom-Json
+          if ($release.tag_name -notmatch '^windows-v(\d+\.\d+\.\d+)$') { throw 'Unexpected release tag' }
+          $version = $Matches[1]
+          $asset = $release.assets | Where-Object name -eq $file
+          if ($asset.state -ne 'uploaded') { throw 'Missing Windows client' }
+
+          foreach ($name in $file, "$file.sha256") {
+            Invoke-WebRequest "$base/$name" -OutFile $name -MaximumRetryCount 2
+          }
+          $hash = (Get-FileHash $file -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($asset.digest -ne "sha256:$hash" -or (Get-Content "$file.sha256" -Raw).Trim() -ne "$hash  $file") {
+            throw 'Public download checksum mismatch'
+          }
+          Write-Host "Anonymous download v$version verified, SHA-256 $hash"
+          [System.IO.Compression.ZipFile]::ExtractToDirectory((Resolve-Path $file).Path, "$PWD/unpacked")
+          $app = "$PWD/unpacked/MediaDedupClient"
+          if (Get-ChildItem $app -Recurse -Force -Include client.toml,.env,*.db,*.sqlite,*.sqlite3) {
+            throw 'Unexpected private files in public ZIP'
+          }
+          $test = Start-Process -FilePath "$app/MediaDedupClient.exe" -ArgumentList '--self-test',$version -PassThru -Wait -WindowStyle Hidden
+          if ($test.ExitCode -ne 0) { throw "EXE self-test failed with code $($test.ExitCode)" }
+          Write-Host "Clean Windows client self-test passed for v$version"

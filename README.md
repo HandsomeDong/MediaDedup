@@ -586,6 +586,8 @@ python3 scripts/generate_test_media.py test-media
 
 推送到 `main` 时，[Windows client 工作流](.github/workflows/windows-client.yml)只在客户端源码、图标、构建脚本、依赖或工作流变动时运行。也可以在 GitHub Actions 中选择该工作流并在 `main` 手动运行。Windows 构建机会完整解压 ZIP，自检原生依赖、图标和版本。校验通过后另一个任务将 ZIP 和校验文件发布到 GitHub Releases。客户端版本 `0.2.N` 的 `N` 取工作流运行编号，与服务端版本独立。
 
+发布后，[公开下载验证](.github/workflows/verify-windows-download.yml)会在另一台 Windows 构建机上匿名查询版本，使用与网页相同的直链下载 ZIP 和校验文件，核对 SHA-256 并运行解压后的 EXE 自检。此检查也可从 Actions 单独运行，不生成新版本。
+
 页面来自连接的后端。普通网页改动只需在 NAS 更新源码并执行 `docker compose up -d --build`。仅更新客户端时，已有的网页按钮会自动指向最新发布，无需重建容器。
 
 如需自行构建，请在安装了 64 位 Python 3.11 的 Windows 上执行以下命令。
