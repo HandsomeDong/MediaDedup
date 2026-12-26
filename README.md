@@ -507,6 +507,14 @@ docker compose down
 
 需要可恢复能力时请优先使用 MediaDedup 隔离区。所有删除结果和失败信息都会写入审计日志。
 
+### 项目内删除与升级
+
+项目管理页按项目和相对路径索引定位记录，文件夹按完整目录边界匹配。缺少相对路径的旧记录会补查绝对路径。此更新沿用数据库结构 14，不需要重新扫描、调整挂载或重新下载 Windows 客户端。升级后请刷新已打开的页面或重开客户端。
+
+提交时页面会锁定选择，服务端拒绝正在处理的同一路径和相互包含的路径。选择后若目标已消失、被替换或发生变化，请刷新并重新确认。不要在删除中途移动或替换内容。文件夹删除会处理其中的全部内容，包括尚未入库的文件。版本校验针对所选目标本身，无法冻结整个目录树。
+
+直接调用 API 的脚本也需要传入选择时的版本。先通过 `GET /api/v1/projects/{project_id}/browse?path=...` 获取所选文件、文件夹或当前目录的 `deletion_version`。向 `POST /api/v1/projects/{project_id}/recycle-paths` 提交 `paths` 和同顺序的 `expected_versions` 数组。Linux 仍要求 `confirm_permanent: true`。缺少版本、版本不符或路径冲突会返回 HTTP 409，请重新查看目标，切勿自动重试。成功时仍同步返回 `moved_targets` 和 `deleted_media_records`。多选按目标逐个处理，遇到错误时先前已完成的操作不会回滚。
+
 ## 支持的媒体类型
 
 图片：`.jpg`、`.jpeg`、`.png`、`.bmp`、`.webp`、`.tif`、`.tiff`、`.heic`、`.avif`。

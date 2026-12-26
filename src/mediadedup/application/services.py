@@ -12,6 +12,7 @@ import json
 import sqlite3
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
 from typing import Any, Callable
@@ -23,7 +24,7 @@ from mediadedup.infrastructure.data_location import BootstrapConfig, DataLayout,
 from mediadedup.infrastructure.storage_health import StorageHealthService
 from mediadedup.services.scanner import ScanService
 from mediadedup.services.inventory import classify
-from mediadedup.services.recycle_bin import RecycleBinService
+from mediadedup.services.recycle_bin import RecycleBinService, deletion_version
 from mediadedup.services.quarantine import QuarantineService
 from mediadedup.services.thumbnails import ThumbnailCache
 from mediadedup.services.upload_checks import UploadChecks
@@ -43,7 +44,7 @@ class ProjectApplicationService:
     def list(self, *, probe: bool = False) -> list[dict[str, Any]]:
         projects = [to_dict(row) for row in self.db.list_projects()]
         by_id = {int(project["id"]): project for project in projects}
-        with self.db.connect() as con:
+        with closing(self.db.connect()) as con:
             active_jobs = con.execute("""SELECT id,status,phase,processed_count,total_count,
                 project_id,target_project_id FROM scan_job
                 WHERE status IN ('running','paused','waiting_for_storage','retrying','cancelling')
@@ -114,8 +115,9 @@ class ProjectApplicationService:
     def remove_exclusions(self, project_id: int, ids: list[int]) -> int:
         return self.db.remove_project_exclusions(project_id, ids)
 
-    def recycle_paths(self, project_id: int, paths: list[str]) -> dict[str, int]:
-        result = self.recycle_bin.recycle_project_paths(project_id, [Path(path) for path in paths])
+    def recycle_paths(self, project_id: int, paths: list[str], expected_versions: list[str]) -> dict[str, int]:
+        result = self.recycle_bin.recycle_project_paths(
+            project_id, [Path(path) for path in paths], expected_versions=expected_versions)
         return {"moved_targets": result.moved_targets,
                 "deleted_media_records": result.deleted_media_records}
 
@@ -886,11 +888,12 @@ class ApplicationServices:
         if project is None:
             raise KeyError(project_id)
         return self._browse_directory(path_text, [Path(project["path"]).expanduser()],
-                                      "项目目录", sort_by, order)
+                                      "项目目录", sort_by, order, include_versions=True)
 
     @staticmethod
     def _browse_directory(path_text: str, configured: list[Path], label: str,
-                          sort_by: str = "name", order: str = "asc") -> dict[str, Any]:
+                          sort_by: str = "name", order: str = "asc", *,
+                          include_versions: bool = False) -> dict[str, Any]:
         if sort_by not in {"name", "created", "modified"}:
             raise ValueError("unsupported directory sort field")
         if order not in {"asc", "desc"}:
@@ -922,6 +925,7 @@ class ApplicationServices:
         assert display_root is not None
         display_path = display_root.joinpath(*resolved.relative_to(allowed).parts)
         try:
+            version = deletion_version(resolved.stat()) if include_versions else None
             entries = list(resolved.iterdir())
             children = [(entry, entry.stat()) for entry in entries if entry.is_dir()]
             media_files = [(entry, entry.stat()) for entry in entries
@@ -954,6 +958,7 @@ class ApplicationServices:
 
             def common_row(entry: Path, stat: os.stat_result) -> dict[str, Any]:
                 return {"name": entry.name, "path": str(display_path / entry.name),
+                        **({"deletion_version": deletion_version(stat)} if include_versions else {}),
                         "created_at": timestamp(created_time_ns(stat)),
                         "modified_at": timestamp(int(stat.st_mtime_ns))}
 
@@ -964,6 +969,7 @@ class ApplicationServices:
             raise RuntimeError(f"目录不可读或 NAS 暂时离线：{resolved}") from exc
         return {
             "path": str(display_path),
+            **({"deletion_version": version} if include_versions else {}),
             "root": str(display_root),
             "parent": str(display_path.parent) if resolved != allowed else None,
             "directories": [common_row(entry, stat) for entry, stat in limited],

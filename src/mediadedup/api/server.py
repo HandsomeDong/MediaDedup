@@ -6,6 +6,7 @@ import copy
 import hashlib
 import json
 import shutil
+from contextlib import closing
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
@@ -17,7 +18,7 @@ from mediadedup.api.schemas import (ConfirmationRequest, DataRootRequest, Exclus
                                     DuplicateScopeRequest, FolderGroupSelectionRequest,
                                     IdsRequest, MatchActionRequest, PathsRequest, ProjectCreate,
                                     PermanentDeleteConfirmation,
-                                    ProjectRelocate, ProjectRename, SettingsUpdate,
+                                    ProjectRecycleRequest, ProjectRelocate, ProjectRename, SettingsUpdate,
                                     SingleMatchSideRequest)
 from mediadedup.api.upload_checks import register_upload_routes, upload_lifespan
 from mediadedup.application import ApplicationServices
@@ -68,7 +69,7 @@ def create_api_app(services: ApplicationServices | None = None, *, data_root: Pa
     @app.get("/api/v1/health/live")
     def liveness() -> dict[str, Any]:
         """Cheap container liveness check that never probes NAS/media roots."""
-        with services.database.connect() as con:
+        with closing(services.database.connect()) as con:
             con.execute("SELECT 1").fetchone()
         return {"status": "ok", "server_version": SERVER_VERSION}
 
@@ -79,14 +80,14 @@ def create_api_app(services: ApplicationServices | None = None, *, data_root: Pa
         states = [project.get("storage_state") for project in projects]
         database_writable = False
         try:
-            with services.database.connect() as con:
+            with closing(services.database.connect()) as con:
                 con.execute("BEGIN IMMEDIATE")
                 con.execute("SELECT 1")
                 con.rollback()
             database_writable = True
         except Exception:
             pass
-        with services.database.connect() as con:
+        with closing(services.database.connect()) as con:
             schema_row = con.execute("SELECT MAX(version) FROM schema_migration").fetchone()
         return {
             "media_root_configured": configured,
@@ -171,11 +172,13 @@ def create_api_app(services: ApplicationServices | None = None, *, data_root: Pa
             raise _translate_error(exc) from exc
 
     @app.post("/api/v1/projects/{project_id}/recycle-paths")
-    def recycle_project_paths(project_id: int, body: PathsRequest) -> dict[str, int]:
+    def recycle_project_paths(project_id: int, body: ProjectRecycleRequest) -> dict[str, int]:
         if services.recycle_bin.permanent_delete and not body.confirm_permanent:
             raise HTTPException(409, "Linux 服务端将永久删除文件；必须明确确认永久删除")
+        if not body.expected_versions:
+            raise HTTPException(409, "缺少目标版本信息，请刷新页面并重新选择要删除的内容")
         try:
-            return services.projects.recycle_paths(project_id, body.paths)
+            return services.projects.recycle_paths(project_id, body.paths, body.expected_versions)
         except BaseException as exc:
             raise _translate_error(exc) from exc
 

@@ -27,6 +27,10 @@ class PathsRequest(BaseModel):
     confirm_permanent: bool = False
 
 
+class ProjectRecycleRequest(PathsRequest):
+    expected_versions: list[str] | None = None
+
+
 class UploadCheckRequest(BaseModel):
     project_id: int | None = Field(default=None, gt=0)
     compare_within: bool = True

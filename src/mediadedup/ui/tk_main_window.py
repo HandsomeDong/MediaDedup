@@ -866,7 +866,8 @@ class MainWindow:
         if not paths:
             return
         try:
-            _root, targets = self.recycle_bin_service.validate_project_paths(project_id, paths)
+            _root, selected = self.recycle_bin_service.prepare_project_paths(project_id, paths)
+            targets = [item.path for item in selected]
         except (OSError, ValueError) as exc:
             messagebox.showerror("不能从项目删除", str(exc)); return
         preview = "\n".join(str(path) for path in targets[:8])
@@ -877,8 +878,8 @@ class MainWindow:
             return
         self.active_project_id = project_id; self.active_project_name = str(project["name"])
         self.project_page.status_var.set(f"正在从项目“{project['name']}”移入回收站…")
-        self._background(self.project_page,
-                         lambda progress: self.recycle_bin_service.recycle_project_paths(project_id, targets, progress))
+        self._background(self.project_page, lambda progress: self.recycle_bin_service.recycle_project_paths(
+            project_id, targets, progress, expected_versions=[item.version for item in selected]))
 
     def add_project_exclusions(self, folder: bool) -> None:
         project_id = self.project_page.selected_id()

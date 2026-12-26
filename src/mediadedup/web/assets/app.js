@@ -435,7 +435,7 @@ async function addExclusions(kind){return openProjectActionPicker('exclude',kind
 
 function projectActionPickerTitle(action,kind){const object=kind==='folder'?'文件夹':'文件';return {add:`选择要登记到项目的${object}`,recycle:`选择要${deletionModeLabel()}的${object}`,exclude:`选择要排除扫描的${object}`}[action];}
 function projectActionPickerFooter(){const picker=state.projectActionPicker,count=picker?picker.selected.size:0;return `<div class="dialog-actions"><span id="project-action-picker-count" class="pill">已选 ${count} 项</span><button onclick="closeProjectActionPicker()">取消</button><button class="primary" ${count?'':'disabled'} onclick="commitProjectActionPicker()">确认选择</button></div>`;}
-async function openProjectActionPicker(action,kind){const project=selectedProject();if(!project)return toast('请先选择项目',true);state.projectActionPicker={action,kind,projectId:Number(project.id),projectRoot:project.path,selected:new Set(),sortBy:'name',sortOrder:'asc',currentPath:project.path};const dialog=$('#project-action-picker-dialog'),content=$('#project-action-picker-content');content.innerHTML=`<h2>${projectActionPickerTitle(action,kind)}</h2><div class="empty">正在读取项目目录…</div>`;dialog.showModal();await browseProjectActionPath(project.path);}
+async function openProjectActionPicker(action,kind){const project=selectedProject();if(!project)return toast('请先选择项目',true);state.projectActionPicker={action,kind,projectId:Number(project.id),projectRoot:project.path,selected:new Map(),visibleVersions:new Map(),browseId:0,submitting:false,sortBy:'name',sortOrder:'asc',currentPath:project.path};const dialog=$('#project-action-picker-dialog'),content=$('#project-action-picker-content');content.innerHTML=`<h2>${projectActionPickerTitle(action,kind)}</h2><div class="empty">正在读取项目目录…</div>`;dialog.showModal();await browseProjectActionPath(project.path);}
 function projectActionPickerSortControls(picker){
   return `<div class="picker-sort">
     <label>排序依据<select onchange="changeProjectActionSort('sortBy',this.value)"><option value="name" ${picker.sortBy==='name'?'selected':''}>名称</option><option value="created" ${picker.sortBy==='created'?'selected':''}>创建时间</option><option value="modified" ${picker.sortBy==='modified'?'selected':''}>修改时间</option></select></label>
@@ -447,18 +447,21 @@ function projectActionEntryMeta(item,sizeText=''){
 }
 function changeProjectActionSort(field,value){
   const picker=state.projectActionPicker;
-  if(!picker)return;
+  if(!picker||picker.submitting)return;
   picker[field]=value;
   browseProjectActionPath(picker.currentPath);
 }
 async function browseProjectActionPath(path){
   const picker=state.projectActionPicker,content=$('#project-action-picker-content');
-  if(!picker||!content)return;
+  if(!picker||!content||picker.submitting)return;
+  const browseId=++picker.browseId;
   picker.currentPath=path;
   content.innerHTML=`<h2>${projectActionPickerTitle(picker.action,picker.kind)}</h2><div class="empty">正在读取项目目录…</div>`;
   try{
     const query=new URLSearchParams({path,sort_by:picker.sortBy,order:picker.sortOrder});
-    const data=await api(`/projects/${picker.projectId}/browse?${query}`),selected=picker.selected,isFolder=picker.kind==='folder';
+    const data=await api(`/projects/${picker.projectId}/browse?${query}`,{cache:'no-store'}),selected=picker.selected,isFolder=picker.kind==='folder';
+    if(picker!==state.projectActionPicker||browseId!==picker.browseId)return;
+    picker.visibleVersions=new Map([data,...data.directories,...(data.files||[])].map(item=>[item.path,item.deletion_version]));
     picker.currentPath=data.path;
     const parent=data.parent?`<button data-path="${esc(data.parent)}" onclick="browseProjectActionPath(this.dataset.path)">⬆ 返回上一级</button>`:'';
     const current=data.path!==data.root&&isFolder?`<label class="picker-current"><input type="checkbox" data-path="${esc(data.path)}" ${checked(selected.has(data.path))} onchange="toggleProjectActionPath(this.dataset.path,this.checked)"> 选择当前文件夹</label>`:'';
@@ -466,13 +469,88 @@ async function browseProjectActionPath(path){
     const files=isFolder?'':(data.files||[]).map(item=>`<div class="picker-entry picker-file"><div class="picker-entry-main"><label><input type="checkbox" data-path="${esc(item.path)}" ${checked(selected.has(item.path))} onchange="toggleProjectActionPath(this.dataset.path,this.checked)"> ${item.media_type==='video'?'🎬':'🖼️'} ${esc(item.name)}</label>${projectActionEntryMeta(item,size(item.size))}</div></div>`).join('');
     content.innerHTML=`<h2>${projectActionPickerTitle(picker.action,picker.kind)}</h2><p class="section-help">浏览范围已锁定在当前项目目录内，支持跨文件夹多选。</p><div class="path-full"><b>当前目录</b><br>${esc(data.path)}</div><div class="picker-navigation-row"><div class="toolbar picker-navigation">${parent}</div>${projectActionPickerSortControls(picker)}</div>${current}<div class="picker-columns"><div><h3>文件夹</h3><div class="picker-list">${directories||'<div class="muted">没有下级文件夹</div>'}</div></div>${isFolder?'':`<div><h3>媒体文件</h3><div class="picker-list">${files||'<div class="muted">当前目录没有受支持的媒体文件</div>'}</div></div>`}</div>${data.truncated?'<div class="danger-note">条目较多，仅显示按当前顺序排列后的前 500 个文件夹和前 500 个媒体文件。</div>':''}${projectActionPickerFooter()}`;
   }catch(error){
+    if(picker!==state.projectActionPicker||browseId!==picker.browseId)return;
     toast(error.message,true);
     content.innerHTML=`<h2>${projectActionPickerTitle(picker.action,picker.kind)}</h2><div class="empty">无法浏览：${esc(error.message)}</div>${projectActionPickerFooter()}`;
   }
 }
-function toggleProjectActionPath(path,value){const picker=state.projectActionPicker;if(!picker)return;value?picker.selected.add(path):picker.selected.delete(path);const count=$('#project-action-picker-count');if(count)count.textContent=`已选 ${picker.selected.size} 项`;const button=$('#project-action-picker-content .dialog-actions .primary');if(button)button.disabled=!picker.selected.size;}
-async function commitProjectActionPicker(){const picker=state.projectActionPicker;if(!picker||!picker.selected.size)return toast('请至少选择一项',true);const paths=[...picker.selected],projectId=picker.projectId;try{if(picker.action==='add'){const preview=paths.slice(0,5).join('\n'),more=paths.length>5?`\n……另有 ${paths.length-5} 项`:'';if(!confirm(`已选择 ${paths.length} 个文件或文件夹：\n${preview}${more}\n\n是否立即扫描、与当前项目查重并保存特征？\n选择“取消”将不会创建任务或写入数据。`))return;await api(`/projects/${projectId}/add-paths`,{method:'POST',body:JSON.stringify({paths})});toast('项目增量扫描与入库已启动');}else if(picker.action==='recycle'){if(!confirm(deletionWarning(`将对 ${paths.length} 个所选路径执行“${deletionModeLabel()}”，并清除对应媒体库数据。`)))return;const result=await api(`/projects/${projectId}/recycle-paths`,{method:'POST',body:JSON.stringify({paths,confirm_permanent:deletionIsPermanent()})});toast(`已${deletionModeLabel()} ${result.moved_targets} 项，清理 ${result.deleted_media_records} 条媒体记录`);}else{const result=await api(`/projects/${projectId}/exclusions`,{method:'POST',body:JSON.stringify({paths,path_type:picker.kind})});toast(`已保存 ${result.added} 个排除项`);}closeProjectActionPicker();render();}catch(error){toast(error.message,true);}}
-function closeProjectActionPicker(){const dialog=$('#project-action-picker-dialog');if(dialog.open)dialog.close();state.projectActionPicker=null;}
+function toggleProjectActionPath(path, value) {
+  const picker = state.projectActionPicker;
+  if (!picker || picker.submitting) return;
+  // Keep the version from the original selection, even when navigating back
+  // to a directory whose contents have since changed.
+  if (value) picker.selected.set(path, picker.visibleVersions.get(path));
+  else picker.selected.delete(path);
+  $('#project-action-picker-count').textContent = `已选 ${picker.selected.size} 项`;
+  $('#project-action-picker-content .dialog-actions .primary').disabled = !picker.selected.size;
+}
+
+function setProjectActionPending(picker, pending) {
+  picker.submitting = pending;
+  const content = $('#project-action-picker-content');
+  content.setAttribute('aria-busy', String(pending));
+  content.querySelectorAll('button, input, select').forEach(el => { el.disabled = pending; });
+  const submit = content.querySelector('.dialog-actions .primary');
+  submit.textContent = pending ? (picker.action === 'recycle' ? '正在删除…' : '正在提交…') : '确认选择';
+  submit.disabled = pending || !picker.selected.size;
+}
+
+async function commitProjectActionPicker() {
+  const picker = state.projectActionPicker;
+  if (!picker || picker.submitting) return;
+  if (!picker.selected.size) return toast('请至少选择一项', true);
+  const paths = [...picker.selected.keys()], projectId = picker.projectId;
+  const preview = paths.slice(0,5).join('\n'), more = paths.length > 5 ? `\n……另有 ${paths.length-5} 项` : '';
+  if (picker.action === 'add' && !confirm(`已选择 ${paths.length} 个文件或文件夹：\n${preview}${more}\n\n是否立即扫描、与当前项目查重并保存特征？\n选择“取消”将不会创建任务、写入数据。`)) return;
+  if (picker.action === 'recycle') {
+    if ([...picker.selected.values()].some(version => !version)) {
+      return toast('缺少目标版本信息，请刷新页面并重新选择', true);
+    }
+    const scope = picker.kind === 'folder' ? '个文件夹及其中的所有内容' : '个文件';
+    if (!confirm(deletionWarning(`将对 ${paths.length} ${scope}执行“${deletionModeLabel()}”，并清除对应的媒体库记录。\n\n${preview}${more}`))) return;
+  }
+  setProjectActionPending(picker, true);
+  try {
+    if (picker.action === 'add') {
+      await api(`/projects/${projectId}/add-paths`, {method:'POST', body:JSON.stringify({paths})});
+      toast('项目增量扫描与入库已启动');
+    } else if (picker.action === 'recycle') {
+      const result = await api(`/projects/${projectId}/recycle-paths`, {
+        method:'POST', body:JSON.stringify({
+          paths, confirm_permanent:deletionIsPermanent(), expected_versions:[...picker.selected.values()]
+        })
+      });
+      toast(`已${deletionModeLabel()} ${result.moved_targets} 项，清理 ${result.deleted_media_records} 条媒体记录`);
+    } else {
+      const result = await api(`/projects/${projectId}/exclusions`, {method:'POST', body:JSON.stringify({paths,path_type:picker.kind})});
+      toast(`已保存 ${result.added} 个排除项`);
+    }
+    picker.submitting = false;
+    closeProjectActionPicker();
+    render();
+  } catch (error) {
+    setProjectActionPending(picker, false);
+    if (picker.action === 'recycle') {
+      // A partial success or a dropped response must never be replayed blindly.
+      picker.selected.clear();
+      await browseProjectActionPath(picker.currentPath);
+      render();
+    }
+    toast(error.message, true);
+  }
+}
+
+function closeProjectActionPicker() {
+  if (state.projectActionPicker?.submitting) return;
+  const dialog = $('#project-action-picker-dialog');
+  if (dialog.open) dialog.close();
+  state.projectActionPicker = null;
+  $('#project-action-picker-content').removeAttribute('aria-busy');
+}
+
+$('#project-action-picker-dialog').addEventListener('cancel', event => {
+  if (state.projectActionPicker?.submitting) event.preventDefault();
+});
 async function removeExclusions(){const project=selectedProject(),checks=[...document.querySelectorAll('.exclusion-check:checked')],ids=checks.map(item=>Number(item.value));if(!project||!ids.length)return toast('请选择排除项',true);const paths=checks.map(item=>{const row=item.closest('.path-row');return row?row.textContent.trim():'';}).filter(Boolean),preview=paths.slice(0,5).join('\n'),more=paths.length>5?`\n……另有 ${paths.length-5} 项`:'';if(!confirm(`准备取消 ${ids.length} 个排除项：\n${preview}${more}\n\n是否立即重新扫描这些内容、与当前项目查重并入库？\n选择“取消”将保留原排除项。`))return;try{await api(`/projects/${project.id}/exclusions/remove-and-scan`,{method:'POST',body:JSON.stringify({ids})});toast('排除项取消及重新扫描任务已启动');render();}catch(error){toast(error.message,true);}}
 
 function rememberServerSelection() {

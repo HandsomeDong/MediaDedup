@@ -225,11 +225,11 @@ class Database:
             return int(cursor.lastrowid)
 
     def list_projects(self) -> list[sqlite3.Row]:
-        with self.connect() as con:
+        with contextlib.closing(self.connect()) as con:
             return list(con.execute("SELECT * FROM scan_project ORDER BY name COLLATE NOCASE"))
 
     def get_project(self, project_id: int) -> sqlite3.Row | None:
-        with self.connect() as con:
+        with contextlib.closing(self.connect()) as con:
             return con.execute("SELECT * FROM scan_project WHERE id=?", (project_id,)).fetchone()
 
     def rename_project(self, project_id: int, name: str) -> bool:
@@ -428,11 +428,37 @@ class Database:
         if project is None:
             raise KeyError(project_id)
         _display, normalized = self._relative_project_path(Path(project["path"]), path)
-        with self.connect() as con:
+        with contextlib.closing(self.connect()) as con:
             row = con.execute("""SELECT media_id FROM scan_project_media
                 WHERE project_id=? AND normalized_relative_path=?""",
                 (project_id, normalized)).fetchone()
         return int(row[0]) if row is not None else None
+
+    @staticmethod
+    def project_deletion_ids(con: sqlite3.Connection, project_id: int, root: Path,
+                             target: Path, *, directory: bool) -> list[int]:
+        """Match only this project's members, including unavailable and legacy rows."""
+        relative = os.path.normcase(str(target.relative_to(root)))
+        absolute = normalize_path(target)
+        # Keep these as separate indexed queries. CROSS JOIN starts the legacy
+        # lookup at the unique absolute path index, not at all project members.
+        current = """SELECT media_id FROM scan_project_media
+            WHERE project_id=? AND normalized_relative_path"""
+        legacy = """SELECT m.id FROM media_item m CROSS JOIN scan_project_media pm
+            WHERE pm.project_id=? AND pm.media_id=m.id AND pm.relative_path IS NULL
+              AND pm.normalized_relative_path IS NULL AND m.normalized_path"""
+        ids = []
+        for query, column, path in ((current, "normalized_relative_path", relative),
+                                    (legacy, "m.normalized_path", absolute)):
+            ids.extend(row[0] for row in con.execute(query + "=?", (project_id, path)))
+            if directory:
+                # BINARY range [folder + separator, folder + next character).
+                # This respects case and component boundaries even for %, _ and [.
+                lower = path + os.sep
+                upper = path + chr(ord(os.sep) + 1)
+                ids.extend(row[0] for row in con.execute(
+                    query + f">=? AND {column}<?", (project_id, lower, upper)))
+        return ids
 
     def link_project_media(self, project_id: int, media_id: int, job_id: int,
                            path: Path | None = None) -> None:
